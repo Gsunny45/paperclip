@@ -43,6 +43,22 @@ export type IssueWriteDenialCode = (typeof ISSUE_WRITE_DENIAL_CODES)[number];
  */
 export type IssueWriteDenialTone = "boundary" | "lock" | "cap" | "attribution";
 
+/**
+ * Which cause fired for `cross_issue_influence_run_context_required`.
+ *
+ * One contract code covers three refusals, so the code alone cannot tell an
+ * agent whether the sanctioned path it was just handed is one it has already
+ * obeyed. The reason rides along in `details` so the response body on its own
+ * separates "you sent no usable run id" from "your run has no source issue".
+ */
+export const ISSUE_WRITE_RUN_CONTEXT_REASONS = [
+  "run_id_missing_or_malformed",
+  "run_not_found_for_agent",
+  "run_has_no_source_issue",
+] as const;
+
+export type IssueWriteRunContextReason = (typeof ISSUE_WRITE_RUN_CONTEXT_REASONS)[number];
+
 export interface IssueWriteDenialCopy {
   code: IssueWriteDenialCode;
   /** HTTP status the server pairs with this code. */
@@ -75,6 +91,16 @@ export interface IssueWriteDenialContext {
   count?: number | null;
   /** ISO timestamp at which log-only rollout becomes enforcement. */
   enforceAt?: string | null;
+  /**
+   * Which of the three refusals behind
+   * `cross_issue_influence_run_context_required` actually fired.
+   *
+   * The shared copy covers both real causes on purpose (it must stay truthful
+   * whichever one fired), so this is the field that lets an agent — or the
+   * board UI — separate "you sent no usable run id" from "the run you named has
+   * no source issue" without parsing prose.
+   */
+  runContextReason?: IssueWriteRunContextReason | null;
 }
 
 export function isIssueWriteDenialCode(
@@ -251,15 +277,24 @@ export function describeIssueWriteDenial(
         tone: "boundary",
         boundary: "Heartbeat run context",
         title: "Cross-issue writes need a run to attribute them to",
+        // Two distinct causes share this code: the request carried no usable run
+        // id (`runContextReason: run_id_missing_or_malformed` /
+        // `run_not_found_for_agent`), or it named a valid run whose context has
+        // no source issue (`run_has_no_source_issue`). Never assert only one of
+        // them — an agent that already sent the header reads a false remedy and
+        // retries the identical request in a loop.
         description:
           `Every agent comment and task update is attributed to a heartbeat run so the ` +
           `cross-issue cap can be counted and the audit trail can name who acted for whom. ` +
-          `This request arrived without a valid run, so it could not be contained.`,
-        whoCanAct: `${actor}, once the request carries its own run id.`,
+          `Either this request carried no run id, or the run it named has no issue in its ` +
+          `context, so the write could not be attributed or contained.`,
+        whoCanAct:
+          `${actor}, once the request carries its own run id on a run whose context names ` +
+          `the task it writes to.`,
         sanctionedPath:
           `Send the \`X-Paperclip-Run-Id\` header with your current run (\`$PAPERCLIP_RUN_ID\`) ` +
-          `and retry.`,
-
+          `and retry. If you already did, the run itself has no source issue — continue from ` +
+          `an issue-bound run (assignment/dispatch) instead of retrying.`,
       };
 
     case "issue_write_attribution_spoof_rejected":
@@ -327,6 +362,14 @@ export function issueWriteDenialResponse(
         boundary: copy.boundary,
         whoCanAct: copy.whoCanAct,
         sanctionedPath: copy.sanctionedPath,
+        // Only `cross_issue_influence_run_context_required` has more than one
+        // cause, and it is the one code whose shared prose deliberately refuses
+        // to pick between them. Publish the cause here so the body alone lets a
+        // client tell "no usable run id was sent" from "the run has no source
+        // issue" without re-parsing sentences.
+        ...(context.runContextReason
+          ? { runContextReason: context.runContextReason }
+          : {}),
       },
     },
   };

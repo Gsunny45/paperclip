@@ -1,7 +1,7 @@
 import { and, count, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { activityLog, heartbeatRuns } from "@paperclipai/db";
-import { isUuidLike, issueWriteDenialResponse } from "@paperclipai/shared";
+import { isUuidLike, issueWriteDenialResponse, type IssueWriteRunContextReason } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 
@@ -27,10 +27,18 @@ export type CrossIssueInfluenceDecision = {
   enforceAt: string;
 };
 
-export function crossIssueInfluenceRunContextError() {
+/**
+ * One denial code covers three refusals, so the copy alone cannot tell an agent
+ * whether the sanctioned path it was handed is one it has already obeyed. The
+ * route passes the cause it actually hit so the body separates "you sent no
+ * usable run id" from "the run you named has no source issue" without prose.
+ */
+export function crossIssueInfluenceRunContextError(reason: IssueWriteRunContextReason) {
   // Copy comes from the shared issue-write denial contract (the open cross-task write design (failure UX))
   // so the agent reading this 403 is told the fix, not just the refusal.
-  const { body } = issueWriteDenialResponse("cross_issue_influence_run_context_required");
+  const { body } = issueWriteDenialResponse("cross_issue_influence_run_context_required", {
+    runContextReason: reason,
+  });
   return forbidden(body.error, body.details);
 }
 
@@ -82,7 +90,9 @@ export async function observeCrossIssueInfluence(
 ): Promise<CrossIssueInfluenceDecision | null> {
   // API-key callers control the run header. Reject malformed UUIDs before the
   // database can turn an untrusted identifier into a PostgreSQL cast error.
-  if (!isUuidLike(input.runId)) throw crossIssueInfluenceRunContextError();
+  if (!isUuidLike(input.runId)) {
+    throw crossIssueInfluenceRunContextError("run_id_missing_or_malformed");
+  }
 
   return db.transaction(async (tx) => {
     const run = await tx
@@ -106,11 +116,11 @@ export async function observeCrossIssueInfluence(
       run.companyId !== input.companyId ||
       run.agentId !== input.agentId
     ) {
-      throw crossIssueInfluenceRunContextError();
+      throw crossIssueInfluenceRunContextError("run_not_found_for_agent");
     }
 
     const sourceIssueId = readRunSourceIssueId(run.contextSnapshot);
-    if (!sourceIssueId) throw crossIssueInfluenceRunContextError();
+    if (!sourceIssueId) throw crossIssueInfluenceRunContextError("run_has_no_source_issue");
     if (
       sourceIssueId === input.targetIssueId ||
       (input.targetIssueIdentifier && sourceIssueId.toUpperCase() === input.targetIssueIdentifier.toUpperCase())

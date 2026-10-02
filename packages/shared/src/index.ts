@@ -160,6 +160,7 @@ export {
 } from "./markdown-work-products.js";
 export {
   ISSUE_WRITE_DENIAL_CODES,
+  ISSUE_WRITE_RUN_CONTEXT_REASONS,
   describeIssueWriteDenial,
   isIssueWriteDenialCode,
   issueWriteDenialApiMessage,
@@ -169,6 +170,7 @@ export {
   type IssueWriteDenialContext,
   type IssueWriteDenialCopy,
   type IssueWriteDenialTone,
+  type IssueWriteRunContextReason,
 } from "./issue-write-denial.js";
 export {
   RESPONSIBLE_USER_DENIAL_CODES,

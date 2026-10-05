@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 
+import type { IssueWriteRunContextReason } from "./issue-write-denial.js";
 import {
   ISSUE_WRITE_DENIAL_CODES,
+  ISSUE_WRITE_RUN_CONTEXT_REASONS,
   describeIssueWriteDenial,
   isIssueWriteDenialCode,
   issueWriteDenialApiMessage,
@@ -84,6 +86,97 @@ describe("describeIssueWriteDenial", () => {
     const copy = describeIssueWriteDenial("cross_issue_influence_run_context_required");
     expect(copy.sanctionedPath).toContain("X-Paperclip-Run-Id");
     expect(copy.sanctionedPath).toContain("PAPERCLIP_RUN_ID");
+  });
+
+  it("keeps today's combined run-context wording byte-for-byte when no reason is given", () => {
+    const copy = describeIssueWriteDenial("cross_issue_influence_run_context_required");
+    expect(copy.description).toBe(
+      "Every agent comment and task update is attributed to a heartbeat run so the " +
+        "cross-issue cap can be counted and the audit trail can name who acted for whom. " +
+        "Either this request carried no run id, or the run it named has no issue in its " +
+        "context, so the write could not be attributed or contained.",
+    );
+    expect(copy.whoCanAct).toBe(
+      "this agent, once the request carries its own run id on a run whose context names " +
+        "the task it writes to.",
+    );
+    expect(copy.sanctionedPath).toBe(
+      "Send the `X-Paperclip-Run-Id` header with your current run (`$PAPERCLIP_RUN_ID`) " +
+        "and retry. If you already did, the run itself has no source issue — continue from " +
+        "an issue-bound run (assignment/dispatch) instead of retrying.",
+    );
+  });
+
+  it("keeps the send-the-header remedy for a missing or malformed run id", () => {
+    const copy = describeIssueWriteDenial("cross_issue_influence_run_context_required", {
+      runContextReason: "run_id_missing_or_malformed",
+    });
+    expect(copy.sanctionedPath).toContain("X-Paperclip-Run-Id");
+    expect(copy.sanctionedPath).toContain("PAPERCLIP_RUN_ID");
+    expect(copy.sanctionedPath).toContain("retry");
+  });
+
+  it("never tells a run whose header was already accepted to resend it", () => {
+    // The loop HER-3 documented: two of the three reasons mean the server already
+    // read a well-formed header, so "send the header and retry" can never work.
+    for (const reason of ["run_not_found_for_agent", "run_has_no_source_issue"] as const) {
+      const path = describeIssueWriteDenial("cross_issue_influence_run_context_required", {
+        runContextReason: reason,
+      }).sanctionedPath;
+      expect(path, reason).not.toMatch(/^Send the `X-Paperclip-Run-Id` header/);
+      expect(path, reason).toMatch(/do not resend it/i);
+    }
+  });
+
+  it("names the issue-bound-run path first when the run has no source issue", () => {
+    const copy = describeIssueWriteDenial("cross_issue_influence_run_context_required", {
+      runContextReason: "run_has_no_source_issue",
+    });
+    expect(copy.description).toContain("whose context has no issue in it");
+    expect(copy.whoCanAct).toContain("cannot be repaired by any header");
+    // "Continue from an issue-bound run" is the actionable sentence; the child
+    // issue fallback is secondary, so it must come after it.
+    expect(copy.sanctionedPath).toContain("issue-bound run");
+    expect(copy.sanctionedPath.indexOf("issue-bound run")).toBeLessThan(
+      copy.sanctionedPath.indexOf("child issue"),
+    );
+  });
+
+  it("points a stale or foreign run id at the run actually executing the request", () => {
+    const copy = describeIssueWriteDenial("cross_issue_influence_run_context_required", {
+      runContextReason: "run_not_found_for_agent",
+      actorLabel: "Space Bunny",
+    });
+    expect(copy.description).toContain("Space Bunny");
+    expect(copy.whoCanAct).toContain("no header fixes a run id");
+    expect(copy.sanctionedPath).toContain("next heartbeat run");
+  });
+
+  it("gives every run-context reason a distinct description, actor, and remedy", () => {
+    const copyFor = (runContextReason: IssueWriteRunContextReason) =>
+      describeIssueWriteDenial("cross_issue_influence_run_context_required", {
+        runContextReason,
+        actorLabel: "Space Bunny",
+      });
+    const combined = describeIssueWriteDenial("cross_issue_influence_run_context_required");
+
+    const paths = ISSUE_WRITE_RUN_CONTEXT_REASONS.map((r) => copyFor(r).sanctionedPath);
+    const descriptions = ISSUE_WRITE_RUN_CONTEXT_REASONS.map((r) => copyFor(r).description);
+    const actors = ISSUE_WRITE_RUN_CONTEXT_REASONS.map((r) => copyFor(r).whoCanAct);
+    expect(new Set(paths).size).toBe(ISSUE_WRITE_RUN_CONTEXT_REASONS.length);
+    expect(new Set(descriptions).size).toBe(ISSUE_WRITE_RUN_CONTEXT_REASONS.length);
+    expect(new Set(actors).size).toBe(ISSUE_WRITE_RUN_CONTEXT_REASONS.length);
+
+    // A reason-specific copy must replace the combined wording, never add to it:
+    // the combined description asserts a cause this response knows is wrong.
+    for (const description of descriptions) {
+      expect(description).not.toBe(combined.description);
+      expect(description).toContain("could not be attributed or contained");
+    }
+    expect(paths).not.toContain(combined.sanctionedPath);
+    for (const whoCanAct of actors) {
+      expect(whoCanAct).toContain("Space Bunny");
+    }
   });
 
   it("tells a spoof attempt that the write itself was fine", () => {
@@ -180,5 +273,22 @@ describe("issueWriteDenialResponse", () => {
     expect(issueWriteDenialResponse("issue_write_assignee_run_lock").status).toBe(409);
     expect(issueWriteDenialResponse("issue_write_attribution_spoof_rejected").status).toBe(422);
     expect(issueWriteDenialResponse("issue_write_not_visible").status).toBe(403);
+  });
+
+  it("keeps the run-context reason and reason-matched remedy in the 403 body", () => {
+    const { status, body } = issueWriteDenialResponse(
+      "cross_issue_influence_run_context_required",
+      { runContextReason: "run_has_no_source_issue" },
+    );
+    expect(status).toBe(403);
+    expect(body.details.runContextReason).toBe("run_has_no_source_issue");
+    expect(body.details.sanctionedPath).toContain("issue-bound run");
+    expect(body.details.sanctionedPath).not.toContain("Send the `X-Paperclip-Run-Id` header");
+    expect(body.error).toContain(body.details.sanctionedPath);
+  });
+
+  it("omits runContextReason when the caller has none to report", () => {
+    const { body } = issueWriteDenialResponse("cross_issue_influence_run_context_required");
+    expect(body.details).not.toHaveProperty("runContextReason");
   });
 });

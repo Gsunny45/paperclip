@@ -177,7 +177,10 @@ describe("cross-issue influence limit rollout", () => {
       kind: "comment",
     })).rejects.toMatchObject({
       status: 403,
-      details: { code: "cross_issue_influence_run_context_required" },
+      details: {
+        code: "cross_issue_influence_run_context_required",
+        runContextReason: "run_not_found_for_agent",
+      },
     });
     expect(fake.inserted).toEqual([]);
   });
@@ -193,7 +196,10 @@ describe("cross-issue influence limit rollout", () => {
       kind: "comment",
     })).rejects.toMatchObject({
       status: 403,
-      details: { code: "cross_issue_influence_run_context_required" },
+      details: {
+        code: "cross_issue_influence_run_context_required",
+        runContextReason: "run_id_missing_or_malformed",
+      },
     });
     expect(fake.inserted).toEqual([]);
   });
@@ -209,8 +215,37 @@ describe("cross-issue influence limit rollout", () => {
       kind: "update",
     })).rejects.toMatchObject({
       status: 403,
-      details: { code: "cross_issue_influence_run_context_required" },
+      details: {
+        code: "cross_issue_influence_run_context_required",
+        runContextReason: "run_has_no_source_issue",
+      },
     });
     expect(fake.inserted).toEqual([]);
+  });
+
+  it("hands each run-context refusal the remedy that reason can actually use", async () => {
+    // A wrong-agent run and a run with no source issue both arrive with a
+    // well-formed header already read. Telling either of them to send the header
+    // is the retry loop HER-7 documented, so the published remedy must differ.
+    const refusalFor = async (fake: ReturnType<typeof counterDb>) => {
+      const error = await observeCrossIssueInfluence(fake.db as never, {
+        companyId: "22222222-2222-4222-8222-222222222222",
+        runId: "11111111-1111-4111-8111-111111111111",
+        agentId: "33333333-3333-4333-8333-333333333333",
+        targetIssueId: "55555555-5555-4555-8555-555555555555",
+        kind: "comment",
+      }).catch((err: unknown) => err as { status: number; details: Record<string, unknown> });
+      return error;
+    };
+
+    const foreign = await refusalFor(counterDb(0, { agentId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }));
+    expect(foreign.details.runContextReason).toBe("run_not_found_for_agent");
+    expect(foreign.details.sanctionedPath as string).not.toMatch(
+      /^Send the `X-Paperclip-Run-Id` header/,
+    );
+
+    const unbound = await refusalFor(counterDb(0, { contextSnapshot: {} }));
+    expect(unbound.details.runContextReason).toBe("run_has_no_source_issue");
+    expect(unbound.details.sanctionedPath as string).toContain("issue-bound run");
   });
 });

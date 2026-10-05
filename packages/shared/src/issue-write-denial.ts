@@ -270,32 +270,76 @@ export function describeIssueWriteDenial(
       };
     }
 
-    case "cross_issue_influence_run_context_required":
+    case "cross_issue_influence_run_context_required": {
+      // One code covers three refusals, so when the caller knows which one fired
+      // the remedy has to name *that* one's fix first: telling an agent whose run
+      // id was already accepted to resend the header is the loop HER-3 documented.
+      // Each reason therefore gets its own sentence. A caller that omits the reason
+      // keeps the combined wording, which stays true whichever cause fired.
+      const runReason = context.runContextReason;
+      const descriptionByReason: Record<IssueWriteRunContextReason, string> = {
+        run_id_missing_or_malformed:
+          `This request's \`X-Paperclip-Run-Id\` value is not a usable run reference, so ` +
+          `the write could not be attributed or contained.`,
+        run_not_found_for_agent:
+          `This request named a run that is not live for this ${actor} — stale, copied, or ` +
+          `already finished — so the write could not be attributed or contained.`,
+        run_has_no_source_issue:
+          `This request named a valid run whose context has no issue in it, so the write ` +
+          `could not be attributed or contained.`,
+      };
+      const sanctionedPathByReason: Record<IssueWriteRunContextReason, string> = {
+        run_id_missing_or_malformed:
+          `Send the \`X-Paperclip-Run-Id\` header with your current run ` +
+          `(\`$PAPERCLIP_RUN_ID\`) and retry.`,
+        run_not_found_for_agent:
+          `Do not resend it: the server already read that value and found no live run for ` +
+          `${actor} under it. Check that \`$PAPERCLIP_RUN_ID\` is the run currently ` +
+          `executing this request and retry once with exactly that; if it has already ` +
+          `finished, continue on the next heartbeat run instead. Otherwise ` +
+          `${CHILD_ISSUE_PATH}.`,
+        run_has_no_source_issue:
+          `The header was accepted, so do not resend it: this run has no issue in its ` +
+          `context, and no retry of the same request can succeed. Continue from an ` +
+          `issue-bound run (assignment/dispatch) instead, or ${CHILD_ISSUE_PATH}.`,
+      };
+      const whoCanActByReason: Record<IssueWriteRunContextReason, string> = {
+        run_id_missing_or_malformed:
+          `${actor}, once the request carries its own run id on a run whose context names ` +
+          `the task it writes to.`,
+        run_not_found_for_agent:
+          `${actor}, from the run currently executing it — no header fixes a run id that ` +
+          `names a different or finished run.`,
+        run_has_no_source_issue:
+          `${actor}, from a run whose context names the task it writes to — this run ` +
+          `cannot be repaired by any header.`,
+      };
+      // Reason omitted: one string that stays truthful across all three causes.
+      const COMBINED_SANCTIONED_PATH =
+        `Send the \`X-Paperclip-Run-Id\` header with your current run (\`$PAPERCLIP_RUN_ID\`) ` +
+        `and retry. If you already did, the run itself has no source issue — continue from ` +
+        `an issue-bound run (assignment/dispatch) instead of retrying.`;
+
       return {
         code,
         status: 403,
         tone: "boundary",
         boundary: "Heartbeat run context",
         title: "Cross-issue writes need a run to attribute them to",
-        // Two distinct causes share this code: the request carried no usable run
-        // id (`runContextReason: run_id_missing_or_malformed` /
-        // `run_not_found_for_agent`), or it named a valid run whose context has
-        // no source issue (`run_has_no_source_issue`). Never assert only one of
-        // them — an agent that already sent the header reads a false remedy and
-        // retries the identical request in a loop.
         description:
           `Every agent comment and task update is attributed to a heartbeat run so the ` +
           `cross-issue cap can be counted and the audit trail can name who acted for whom. ` +
-          `Either this request carried no run id, or the run it named has no issue in its ` +
-          `context, so the write could not be attributed or contained.`,
-        whoCanAct:
-          `${actor}, once the request carries its own run id on a run whose context names ` +
-          `the task it writes to.`,
-        sanctionedPath:
-          `Send the \`X-Paperclip-Run-Id\` header with your current run (\`$PAPERCLIP_RUN_ID\`) ` +
-          `and retry. If you already did, the run itself has no source issue — continue from ` +
-          `an issue-bound run (assignment/dispatch) instead of retrying.`,
+          (runReason
+            ? descriptionByReason[runReason]
+            : `Either this request carried no run id, or the run it named has no issue in ` +
+              `its context, so the write could not be attributed or contained.`),
+        whoCanAct: runReason
+          ? whoCanActByReason[runReason]
+          : `${actor}, once the request carries its own run id on a run whose context names ` +
+            `the task it writes to.`,
+        sanctionedPath: runReason ? sanctionedPathByReason[runReason] : COMBINED_SANCTIONED_PATH,
       };
+    }
 
     case "issue_write_attribution_spoof_rejected":
       return {

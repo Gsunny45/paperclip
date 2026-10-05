@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { readFile, rm } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -83,6 +85,17 @@ describe(`durable file delivery (${liveDaytona ? "Daytona" : "local processes"})
     const token = createLocalAgentJwt(fixture.agentId, fixture.companyId, "codex_local", fixture.runId)!;
     const remote = await execution(fixture.workspace);
     const installedHelper = await remote.write("paperclip-upload-artifact.sh", await readFile(helper));
+    // jq is not a dependency of the Paperclip runtime, so the helper has to work
+    // with jq absent. Put a booby-trapped jq first on PATH: it records any call
+    // and exits 127, so this fails loudly if the helper ever reaches for jq
+    // again -- including on a host where jq *is* installed and the upload would
+    // otherwise succeed either way, proving nothing.
+    const trapDir = mkdtempSync(path.join(os.tmpdir(), "paperclip-upload-jq-trap-"));
+    const trapLog = path.join(trapDir, "invoked.log");
+    const jqShim = path.join(trapDir, "jq");
+    writeFileSync(jqShim, `#!/usr/bin/env bash\necho "jq $*" >> ${JSON.stringify(trapLog)}\necho "jq must not be used" >&2\nexit 127\n`);
+    chmodSync(jqShim, 0o755);
+    cleanup.push(async () => { rmSync(trapDir, { recursive: true, force: true }); });
     const target: AdapterSandboxExecutionTarget = {
       kind: "remote", transport: "sandbox", providerKey: liveDaytona ? "daytona" : "local-test", remoteCwd: remote.workspace,
       runner: remote.runner, timeoutMs: 30_000,
@@ -101,7 +114,8 @@ describe(`durable file delivery (${liveDaytona ? "Daytona" : "local processes"})
     expect(bridge?.env.PAPERCLIP_API_BRIDGE_MODE).toBe(duplex ? "http2_v1" : "queue_v1");
     const env = { ...bridge!.env, PAPERCLIP_RUN_ID: fixture.runId,
       PAPERCLIP_COMPANY_ID: fixture.companyId, PAPERCLIP_TASK_ID: fixture.issueId,
-      PAPERCLIP_HELPER_STATE_DIR: path.join(remote.workspace, ".helper-state") };
+      PAPERCLIP_HELPER_STATE_DIR: path.join(remote.workspace, ".helper-state"),
+      PATH: `${trapDir}${path.delimiter}${process.env.PATH ?? ""}` };
     const headers = { authorization: `Bearer ${bridge!.env.PAPERCLIP_API_KEY}` };
     const receipts: Array<{ attachment: { id: string; contentPath: string; downloadPath: string } }> = [];
     try {
@@ -128,6 +142,10 @@ describe(`durable file delivery (${liveDaytona ? "Daytona" : "local processes"})
       expect(await server.db.select().from(issueAttachments).where(eq(issueAttachments.issueId, fixture.issueId))).toHaveLength(2);
       expect(await server.db.select().from(issueWorkProducts).where(eq(issueWorkProducts.issueId, fixture.issueId))).toHaveLength(2);
       expect(await server.db.select().from(issueComments).where(eq(issueComments.issueId, fixture.issueId))).toHaveLength(1);
+      // The full upload path ran with a booby-trapped jq first on PATH and never
+      // reached it: upload, dedup reconciliation, download paths and payload
+      // construction all completed with no jq invocation.
+      expect(existsSync(trapLog)).toBe(false);
     } finally { await bridge?.stop(); await remote.close(); }
     // The workspace and runner are gone; a fresh request still reads persisted bytes.
     await rm(fixture.workspace, { recursive: true, force: true });

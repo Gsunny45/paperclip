@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+  ISSUE_WRITE_RUN_CONTEXT_REASONS,
+  describeIssueWriteDenial,
+} from "@paperclipai/shared";
+import {
   CROSS_ISSUE_INFLUENCE_ENFORCE_AT,
   CROSS_ISSUE_INFLUENCE_LIMIT,
   crossIssueInfluenceLimitError,
+  crossIssueInfluenceRunContextError,
   evaluateCrossIssueInfluenceLimit,
   observeCrossIssueInfluence,
 } from "../services/cross-issue-influence-limit.ts";
@@ -247,5 +252,69 @@ describe("cross-issue influence limit rollout", () => {
     const unbound = await refusalFor(counterDb(0, { contextSnapshot: {} }));
     expect(unbound.details.runContextReason).toBe("run_has_no_source_issue");
     expect(unbound.details.sanctionedPath as string).toContain("issue-bound run");
+  });
+
+  // The tests above drive the service with a fake db, which proves the guard
+  // *reaches* the reason. This one pins the bytes the route hands the error
+  // handler, because "the function is green" and "the server serves it" are
+  // different claims: HER-10 recorded a committed fix that was green in CI and
+  // still absent from the running control plane, and the only way to tell those
+  // apart is an assertion on the body itself.
+  describe("served run-context refusal body", () => {
+    const servedBodyFor = (reason: (typeof ISSUE_WRITE_RUN_CONTEXT_REASONS)[number]) => {
+      const error = crossIssueInfluenceRunContextError(reason);
+      return { status: error.status, details: error.details as Record<string, unknown> };
+    };
+
+    it("is a 403 that names the cause and hands out three different remedies", () => {
+      const served = ISSUE_WRITE_RUN_CONTEXT_REASONS.map((reason) => ({
+        reason,
+        ...servedBodyFor(reason),
+      }));
+
+      expect(served.map((entry) => entry.status)).toEqual([403, 403, 403]);
+      for (const entry of served) {
+        expect(entry.details.code).toBe("cross_issue_influence_run_context_required");
+        expect(entry.details.runContextReason).toBe(entry.reason);
+      }
+
+      const paths = served.map((entry) => entry.details.sanctionedPath as string);
+      expect(new Set(paths).size).toBe(ISSUE_WRITE_RUN_CONTEXT_REASONS.length);
+    });
+
+    it("tells the one cause the header can fix to send it, and tells the other two not to", () => {
+      // Only `run_id_missing_or_malformed` arrives before the server read a
+      // usable run id. The other two are reached *with* a well-formed header
+      // already in hand, so "send the header and retry" is the retry loop this
+      // copy exists to end.
+      const missing = servedBodyFor("run_id_missing_or_malformed");
+      expect(missing.details.sanctionedPath as string).toMatch(
+        /^Send the `X-Paperclip-Run-Id` header/,
+      );
+      expect(missing.details.sanctionedPath as string).not.toContain("If you already did");
+
+      for (const reason of ["run_not_found_for_agent", "run_has_no_source_issue"] as const) {
+        const path = servedBodyFor(reason).details.sanctionedPath as string;
+        expect(path).not.toMatch(/^Send the `X-Paperclip-Run-Id` header/);
+        expect(path).toMatch(/do not resend it/i);
+      }
+
+      // The exact sentence an unbound run reads instead of being told to retry.
+      expect(servedBodyFor("run_has_no_source_issue").details.sanctionedPath as string).toContain(
+        "The header was accepted, so do not resend it",
+      );
+    });
+
+    it("stays the copy the shared denial contract publishes for that reason", () => {
+      // If this ever fails, the route is hand-rolling copy instead of delegating
+      // to the shared contract every other denial in the product uses.
+      for (const reason of ISSUE_WRITE_RUN_CONTEXT_REASONS) {
+        expect(servedBodyFor(reason).details.sanctionedPath).toBe(
+          describeIssueWriteDenial("cross_issue_influence_run_context_required", {
+            runContextReason: reason,
+          }).sanctionedPath,
+        );
+      }
+    });
   });
 });

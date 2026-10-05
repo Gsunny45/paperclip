@@ -58,6 +58,247 @@ json_bool() {
   fi
 }
 
+# JSON is built and read with node, not jq.
+#
+# This helper is the sanctioned way to hand a deliverable file to the board, and
+# it only ever runs inside a Paperclip runtime, so node is guaranteed present.
+# jq is a separate package that is absent on plenty of hosts, and the old
+# `require_command jq` aborted this script before any upload was attempted -- so
+# the sanctioned deliverable path was dead everywhere jq was missing and every
+# agent fell back to the workspace-only path.
+#
+# Documents travel on stdin and strings travel in the environment, so quotes,
+# `$vars`, backticks and newlines reach the payload verbatim. Where a helper
+# replaces a jq filter, the comment above it names the filter it reproduces.
+
+# jq -e '.outcome == "indeterminate"' -- exit 0 only for a body carrying the
+# structured marker. Unparseable input reads as "not indeterminate" rather than
+# crashing, matching jq's non-zero exit for a filter that produced nothing.
+json_is_indeterminate() {
+  node -e '
+    let parsed = null;
+    try {
+      parsed = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    } catch {}
+    process.exitCode =
+      parsed !== null && typeof parsed === "object" && parsed.outcome === "indeterminate" ? 0 : 1;
+  ' <"$1"
+}
+
+# jq -r '.a // .b // empty': print the first candidate that is neither null nor
+# false, matching `//`'s falsy handling so a chained alternation keeps its order.
+json_string_field() {
+  node -e '
+    let parsed = null;
+    try {
+      parsed = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    } catch {}
+    for (const key of process.argv.slice(1)) {
+      const value = parsed !== null && typeof parsed === "object" ? parsed[key] : undefined;
+      if (value !== undefined && value !== null && value !== false) {
+        process.stdout.write(typeof value === "string" ? value : JSON.stringify(value) ?? "");
+        break;
+      }
+    }
+  ' "$@"
+}
+
+# jq -r '.byteSize // 0'. This value is spliced in as a JSON number, so emit
+# number text rather than a bare string; a missing or unusable value becomes 0
+# exactly as `// 0` did.
+json_number_field() {
+  node -e '
+    const key = process.argv[2];
+    let parsed = null;
+    try {
+      parsed = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    } catch {}
+    const raw = parsed !== null && typeof parsed === "object" ? parsed[key] : undefined;
+    const value = typeof raw === "number" ? raw : Number(raw ?? 0);
+    process.stdout.write(JSON.stringify(Number.isFinite(value) ? value : 0));
+  ' "$1"
+}
+
+# jq -r '.downloadPath // (if .contentPath then (.contentPath + "?download=1") else "" end)'
+json_download_path() {
+  node -e '
+    let parsed = null;
+    try {
+      parsed = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    } catch {}
+    const record = parsed !== null && typeof parsed === "object" ? parsed : {};
+    let value = record.downloadPath;
+    if (value === undefined || value === null || value === false) {
+      value = record.contentPath ? `${record.contentPath}?download=1` : "";
+    }
+    process.stdout.write(typeof value === "string" ? value : JSON.stringify(value) ?? "");
+  '
+}
+
+# jq -nc 'first($attachments[] | select(.originatingRunId == $runId and
+#   ((.sha256 // "") | ascii_downcase) == ($sha256 | ascii_downcase) and
+#   (.originalFilename // "") == $originalFilename and
+#   ((.contentType // "") | ascii_downcase) == ($contentType | ascii_downcase))) // empty'
+#
+# Run this reconciliation before re-uploading: a prior invocation whose response
+# was lost may still have committed, and reusing that attachment is what keeps a
+# retry from silently duplicating the deliverable.
+find_matching_attachment() {
+  PAPERCLIP_HELPER_RUN_ID="$1" \
+  PAPERCLIP_HELPER_SHA256="$2" \
+  PAPERCLIP_HELPER_ORIGINAL_FILENAME="$3" \
+  PAPERCLIP_HELPER_CONTENT_TYPE="$4" \
+    node -e '
+      let parsed = null;
+      try {
+        parsed = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+      } catch {}
+      const items = Array.isArray(parsed)
+        ? parsed
+        : parsed !== null && typeof parsed === "object"
+          ? Object.values(parsed)
+          : [];
+      const value = (item, key) => (item !== null && typeof item === "object" ? item[key] : undefined);
+      // jq compares strictly, so an absent field never equals an empty string.
+      const equal = (raw, want) => raw !== undefined && raw !== null && raw !== false && String(raw) === want;
+      const wantRunId = process.env.PAPERCLIP_HELPER_RUN_ID ?? "";
+      const wantSha = (process.env.PAPERCLIP_HELPER_SHA256 ?? "").toLowerCase();
+      const wantFilename = process.env.PAPERCLIP_HELPER_ORIGINAL_FILENAME ?? "";
+      const wantContentType = (process.env.PAPERCLIP_HELPER_CONTENT_TYPE ?? "").toLowerCase();
+      const match = items.find(
+        (item) =>
+          equal(value(item, "originatingRunId"), wantRunId) &&
+          equal(value(item, "sha256")?.toString().toLowerCase(), wantSha) &&
+          equal(value(item, "originalFilename"), wantFilename) &&
+          equal(value(item, "contentType")?.toString().toLowerCase(), wantContentType),
+      );
+      if (match !== undefined && match !== null && match !== false) {
+        process.stdout.write(JSON.stringify(match));
+      }
+    '
+}
+
+# jq -nc over the resolved upload settings, used by --dry-run.
+build_dry_run_payload() {
+  PAPERCLIP_UPLOAD_FILE="$file_path" \
+  PAPERCLIP_UPLOAD_ISSUE_ID="$issue_id" \
+  PAPERCLIP_UPLOAD_COMPANY_ID="$company_id" \
+  PAPERCLIP_UPLOAD_TITLE="$title" \
+  PAPERCLIP_UPLOAD_SUMMARY="$summary" \
+  PAPERCLIP_UPLOAD_CONTENT_TYPE="$content_type" \
+  PAPERCLIP_UPLOAD_STATUS="$status" \
+  PAPERCLIP_UPLOAD_CHAT_COMMENT="$chat_comment" \
+  PAPERCLIP_UPLOAD_CREATE_WORK_PRODUCT="$create_work_product_json" \
+  PAPERCLIP_UPLOAD_IS_PRIMARY="$is_primary_json" \
+    node -e '
+      const env = process.env;
+      const text = (key) => env[key] ?? "";
+      const chatComment = text("PAPERCLIP_UPLOAD_CHAT_COMMENT");
+      process.stdout.write(
+        JSON.stringify(
+          {
+            file: text("PAPERCLIP_UPLOAD_FILE"),
+            issueId: text("PAPERCLIP_UPLOAD_ISSUE_ID"),
+            companyId: text("PAPERCLIP_UPLOAD_COMPANY_ID"),
+            title: text("PAPERCLIP_UPLOAD_TITLE"),
+            summary: text("PAPERCLIP_UPLOAD_SUMMARY"),
+            contentType: text("PAPERCLIP_UPLOAD_CONTENT_TYPE"),
+            status: text("PAPERCLIP_UPLOAD_STATUS"),
+            chatComment: chatComment === "" ? null : chatComment,
+            createWorkProduct: text("PAPERCLIP_UPLOAD_CREATE_WORK_PRODUCT") === "true",
+            isPrimary: text("PAPERCLIP_UPLOAD_IS_PRIMARY") === "true",
+          },
+          null,
+          2,
+        ),
+      );
+    '
+}
+
+# jq -nc for the artifact work product bound to the uploaded attachment.
+build_work_product_payload() {
+  PAPERCLIP_UPLOAD_TITLE="$title" \
+  PAPERCLIP_UPLOAD_SUMMARY="$summary" \
+  PAPERCLIP_UPLOAD_STATUS="$status" \
+  PAPERCLIP_UPLOAD_RUN_ID="$PAPERCLIP_RUN_ID" \
+  PAPERCLIP_UPLOAD_ATTACHMENT_ID="$attachment_id" \
+  PAPERCLIP_UPLOAD_CONTENT_TYPE="$content_type" \
+  PAPERCLIP_UPLOAD_BYTE_SIZE="$byte_size" \
+  PAPERCLIP_UPLOAD_CONTENT_PATH="$content_path" \
+  PAPERCLIP_UPLOAD_OPEN_PATH="$open_path" \
+  PAPERCLIP_UPLOAD_DOWNLOAD_PATH="$download_path" \
+  PAPERCLIP_UPLOAD_ORIGINAL_FILENAME="$original_filename" \
+  PAPERCLIP_UPLOAD_IS_PRIMARY="$is_primary_json" \
+    node -e '
+      const env = process.env;
+      const text = (key) => env[key] ?? "";
+      const summary = text("PAPERCLIP_UPLOAD_SUMMARY");
+      const originalFilename = text("PAPERCLIP_UPLOAD_ORIGINAL_FILENAME");
+      const rawByteSize = Number(text("PAPERCLIP_UPLOAD_BYTE_SIZE"));
+      process.stdout.write(
+        JSON.stringify({
+          type: "artifact",
+          provider: "paperclip",
+          title: text("PAPERCLIP_UPLOAD_TITLE"),
+          status: text("PAPERCLIP_UPLOAD_STATUS"),
+          reviewState: "none",
+          isPrimary: text("PAPERCLIP_UPLOAD_IS_PRIMARY") === "true",
+          healthStatus: "unknown",
+          summary: summary === "" ? null : summary,
+          createdByRunId: text("PAPERCLIP_UPLOAD_RUN_ID"),
+          metadata: {
+            attachmentId: text("PAPERCLIP_UPLOAD_ATTACHMENT_ID"),
+            contentType: text("PAPERCLIP_UPLOAD_CONTENT_TYPE"),
+            byteSize: Number.isFinite(rawByteSize) ? rawByteSize : 0,
+            contentPath: text("PAPERCLIP_UPLOAD_CONTENT_PATH"),
+            openPath: text("PAPERCLIP_UPLOAD_OPEN_PATH"),
+            downloadPath: text("PAPERCLIP_UPLOAD_DOWNLOAD_PATH"),
+            originalFilename: originalFilename === "" ? null : originalFilename,
+          },
+        }),
+      );
+    '
+}
+
+# jq -nc '{body: $body, attachmentIds: [$attachmentId]}'
+build_chat_comment_payload() {
+  PAPERCLIP_UPLOAD_BODY="$1" \
+  PAPERCLIP_UPLOAD_ATTACHMENT_ID="$2" \
+    node -e '
+      process.stdout.write(
+        JSON.stringify({
+          body: process.env.PAPERCLIP_UPLOAD_BODY ?? "",
+          attachmentIds: [process.env.PAPERCLIP_UPLOAD_ATTACHMENT_ID ?? ""],
+        }),
+      );
+    '
+}
+
+# jq -n '{attachment: $attachment, workProduct: $workProduct, chatComment: $chatComment}'
+# for --output json. Each value is already a JSON document or the literal null.
+build_json_output() {
+  PAPERCLIP_UPLOAD_ATTACHMENT="$attachment" \
+  PAPERCLIP_UPLOAD_WORK_PRODUCT="$work_product" \
+  PAPERCLIP_UPLOAD_CHAT_RESPONSE="$chat_response" \
+    node -e '
+      const env = process.env;
+      const parse = (raw) => {
+        try {
+          return JSON.parse(raw ?? "null");
+        } catch {
+          return null;
+        }
+      };
+      process.stdout.write(
+        JSON.stringify({
+          attachment: parse(env.PAPERCLIP_UPLOAD_ATTACHMENT),
+          workProduct: parse(env.PAPERCLIP_UPLOAD_WORK_PRODUCT),
+          chatComment: parse(env.PAPERCLIP_UPLOAD_CHAT_RESPONSE),
+        }),
+      );
+    '
+}
+
 detect_content_type() {
   local path="$1"
   local lower
@@ -183,7 +424,7 @@ upload_file() {
     printf '\n' >&2
     # The bridge uses a structured 409 outcome after a possibly committed
     # mutation. Keep the marker so the next invocation reconciles by listing.
-    if [[ "$status_code" == "409" ]] && jq -e '.outcome == "indeterminate"' "$response_file" >/dev/null 2>&1; then
+    if [[ "$status_code" == "409" ]] && json_is_indeterminate "$response_file"; then
       indeterminate=1
     fi
     rm -f "$response_file"
@@ -370,7 +611,7 @@ if [[ -n "$chat_comment" && "$create_work_product" != "1" ]]; then
 fi
 
 require_command curl
-require_command jq
+require_command node
 
 if [[ -z "$title" ]]; then
   title="$(basename "$file_path")"
@@ -383,18 +624,8 @@ fi
 if [[ "$dry_run" == "1" ]]; then
   create_work_product_json="$(json_bool "$create_work_product")"
   is_primary_json="$(json_bool "$is_primary")"
-  jq -n \
-    --arg file "$file_path" \
-    --arg issueId "$issue_id" \
-    --arg companyId "$company_id" \
-    --arg title "$title" \
-    --arg summary "$summary" \
-    --arg contentType "$content_type" \
-    --arg status "$status" \
-    --arg chatComment "$chat_comment" \
-    --argjson createWorkProduct "$create_work_product_json" \
-    --argjson isPrimary "$is_primary_json" \
-    '{file: $file, issueId: $issueId, companyId: $companyId, title: $title, summary: $summary, contentType: $contentType, status: $status, chatComment: (if $chatComment == "" then null else $chatComment end), createWorkProduct: $createWorkProduct, isPrimary: $isPrimary}'
+  build_dry_run_payload
+  printf '\n'
   exit 0
 fi
 
@@ -431,21 +662,11 @@ fi
 for ((lookup_attempt = 1; lookup_attempt <= lookup_attempts; lookup_attempt++)); do
   existing_attachments="$(request_json GET "$api_base/issues/$issue_id/attachments")"
   attachment="$(
-    jq -nc \
-      --argjson attachments "$existing_attachments" \
-      --arg runId "$PAPERCLIP_RUN_ID" \
-      --arg sha256 "$file_sha256" \
-      --arg originalFilename "$original_filename" \
-      --arg contentType "$content_type" \
-      'first(
-        $attachments[]
-        | select(
-            .originatingRunId == $runId
-            and ((.sha256 // "") | ascii_downcase) == ($sha256 | ascii_downcase)
-            and (.originalFilename // "") == $originalFilename
-            and ((.contentType // "") | ascii_downcase) == ($contentType | ascii_downcase)
-          )
-      ) // empty'
+    find_matching_attachment \
+      "$PAPERCLIP_RUN_ID" \
+      "$file_sha256" \
+      "$original_filename" \
+      "$content_type" <<<"$existing_attachments"
   )"
   if [[ -n "$attachment" ]]; then
     reused_attachment=1
@@ -481,9 +702,9 @@ if [[ -z "$attachment" ]]; then
   fi
 fi
 
-attachment_id="$(jq -r '.id // empty' <<<"$attachment")"
-content_path="$(jq -r '.contentPath // empty' <<<"$attachment")"
-download_path="$(jq -r '.downloadPath // (if .contentPath then (.contentPath + "?download=1") else "" end)' <<<"$attachment")"
+attachment_id="$(json_string_field id <<<"$attachment")"
+content_path="$(json_string_field contentPath <<<"$attachment")"
+download_path="$(json_download_path <<<"$attachment")"
 if [[ -z "$attachment_id" || -z "$content_path" || -z "$download_path" ]]; then
   printf 'Upload response did not include attachment path metadata.\n' >&2
   printf '%s\n' "$attachment" >&2
@@ -494,45 +715,11 @@ rm -f "$unknown_upload_marker"
 work_product="null"
 if [[ "$create_work_product" == "1" ]]; then
   is_primary_json="$(json_bool "$is_primary")"
-  byte_size="$(jq -r '.byteSize // 0' <<<"$attachment")"
-  open_path="$(jq -r '.openPath // .contentPath // empty' <<<"$attachment")"
-  original_filename="$(jq -r '.originalFilename // empty' <<<"$attachment")"
+  byte_size="$(json_number_field byteSize <<<"$attachment")"
+  open_path="$(json_string_field openPath contentPath <<<"$attachment")"
+  original_filename="$(json_string_field originalFilename <<<"$attachment")"
 
-  work_product_payload="$(
-    jq -nc \
-      --arg title "$title" \
-      --arg summary "$summary" \
-      --arg status "$status" \
-      --arg runId "$PAPERCLIP_RUN_ID" \
-      --arg attachmentId "$attachment_id" \
-      --arg contentType "$content_type" \
-      --argjson byteSize "$byte_size" \
-      --arg contentPath "$content_path" \
-      --arg openPath "$open_path" \
-      --arg downloadPath "$download_path" \
-      --arg originalFilename "$original_filename" \
-      --argjson isPrimary "$is_primary_json" \
-      '{
-        type: "artifact",
-        provider: "paperclip",
-        title: $title,
-        status: $status,
-        reviewState: "none",
-        isPrimary: $isPrimary,
-        healthStatus: "unknown",
-        summary: (if $summary == "" then null else $summary end),
-        createdByRunId: $runId,
-        metadata: {
-          attachmentId: $attachmentId,
-          contentType: $contentType,
-          byteSize: $byteSize,
-          contentPath: $contentPath,
-          openPath: $openPath,
-          downloadPath: $downloadPath,
-          originalFilename: (if $originalFilename == "" then null else $originalFilename end)
-        }
-      }'
-  )"
+  work_product_payload="$(build_work_product_payload)"
 
   work_product="$(
     request_json \
@@ -544,19 +731,14 @@ fi
 
 chat_response="null"
 if [[ -n "$chat_comment" ]]; then
-  chat_comment_payload="$(
-    jq -nc \
-      --arg body "$chat_comment" \
-      --arg attachmentId "$attachment_id" \
-      '{body: $body, attachmentIds: [$attachmentId]}'
-  )"
+  chat_comment_payload="$(build_chat_comment_payload "$chat_comment" "$attachment_id")"
   chat_response="$(
     request_json \
       POST \
       "$api_base/issues/$issue_id/comments" \
       "$chat_comment_payload"
   )"
-  chat_comment_id="$(jq -r '.id // empty' <<<"$chat_response")"
+  chat_comment_id="$(json_string_field id <<<"$chat_response")"
   if [[ -z "$chat_comment_id" ]]; then
     printf 'Chat attachment response did not include a comment id.\n' >&2
     exit 1
@@ -564,15 +746,12 @@ if [[ -n "$chat_comment" ]]; then
 fi
 
 if [[ "$output_format" == "json" ]]; then
-  jq -n \
-    --argjson attachment "$attachment" \
-    --argjson workProduct "$work_product" \
-    --argjson chatComment "$chat_response" \
-    '{attachment: $attachment, workProduct: $workProduct, chatComment: $chatComment}'
+  build_json_output
+  printf '\n'
   exit 0
 fi
 
-work_product_id="$(jq -r '.id // empty' <<<"$work_product")"
+work_product_id="$(json_string_field id <<<"$work_product")"
 
 if [[ "$reused_attachment" == "1" ]]; then
   printf 'Reused matching artifact from this run\n\n'

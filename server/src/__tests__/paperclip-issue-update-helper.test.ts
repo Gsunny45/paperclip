@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -66,7 +68,11 @@ describe("paperclip issue update helper", () => {
     return { baseUrl: `http://127.0.0.1:${port}`, requests };
   }
 
-  function runHelper(apiUrl: string, args: string[]): Promise<HelperResult> {
+  function runHelper(
+    apiUrl: string,
+    args: string[],
+    envOverride: Record<string, string> = {},
+  ): Promise<HelperResult> {
     return new Promise((resolve, reject) => {
       const child = spawn("bash", [HELPER_PATH, ...args], {
         env: {
@@ -74,6 +80,7 @@ describe("paperclip issue update helper", () => {
           PAPERCLIP_API_URL: apiUrl,
           PAPERCLIP_API_KEY: "test-key",
           PAPERCLIP_RUN_ID: "test-run",
+          ...envOverride,
         },
         stdio: ["ignore", "pipe", "pipe"],
       });
@@ -183,4 +190,39 @@ describe("paperclip issue update helper", () => {
     expect(result.stderr).toContain("FAILED after 2 attempts");
     expect(result.stderr).toContain("NOT saved");
   }, 15_000);
+
+  it("completes the write without jq installed and never invokes jq", async () => {
+    // jq is not a dependency of the Paperclip runtime, so hosts without it must
+    // still be able to record a disposition. The helper used to abort on
+    // `require_command jq` before sending anything, which cost every agent on
+    // those hosts the write at the end of the heartbeat. Put a booby-trapped jq
+    // first on PATH: it records any call and fails loudly, so this test fails if
+    // the helper ever reaches for jq again -- on hosts where jq *is* installed
+    // and the other cases here would silently prove nothing.
+    const { baseUrl, requests } = await startServer((request, _attempt, res) => {
+      const payload = JSON.parse(request.body) as { status?: string };
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: "issue-1", status: payload.status }));
+    });
+
+    const trapDir = mkdtempSync(path.join(os.tmpdir(), "paperclip-jq-trap-"));
+    const trapLog = path.join(trapDir, "invoked.log");
+    const jqShim = path.join(trapDir, "jq");
+    writeFileSync(jqShim, `#!/usr/bin/env bash\necho "jq $*" >> ${JSON.stringify(trapLog)}\necho "jq must not be used" >&2\nexit 127\n`);
+    chmodSync(jqShim, 0o755);
+
+    try {
+      const result = await runHelper(baseUrl, doneArgs, {
+        PATH: `${trapDir}${path.delimiter}${process.env.PATH ?? ""}`,
+      });
+
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.stdout)).toMatchObject({ id: "issue-1", status: "done" });
+      expect(requests).toHaveLength(1);
+      expect(existsSync(trapLog)).toBe(false);
+    } finally {
+      if (existsSync(trapLog)) readFileSync(trapLog, "utf8");
+      rmSync(trapDir, { recursive: true, force: true });
+    }
+  });
 });

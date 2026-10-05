@@ -80,17 +80,36 @@ elif [[ ! -t 0 ]]; then
   comment="$(cat)"
 fi
 
-require_command jq
+# JSON is built and read with node, not jq: this helper runs inside a Paperclip
+# runtime, so node is guaranteed present, while jq is a separate package that is
+# absent on plenty of hosts. A missing jq made this helper -- the sanctioned way
+# to record a disposition -- abort before it sent anything, so agents lost the
+# write at the end of the heartbeat.
+require_command node
 
-payload="$(
-  jq -nc \
-    --arg status "$status" \
-    --arg comment "$comment" \
-    '
-      (if $status == "" then {} else {status: $status} end) +
-      (if $comment == "" then {} else {comment: $comment} end)
-    '
-)"
+build_payload() {
+  PAPERCLIP_HELPER_STATUS="$status" PAPERCLIP_HELPER_COMMENT="$comment" node -e '
+    const payload = {};
+    const status = process.env.PAPERCLIP_HELPER_STATUS ?? "";
+    const comment = process.env.PAPERCLIP_HELPER_COMMENT ?? "";
+    if (status !== "") payload.status = status;
+    if (comment !== "") payload.comment = comment;
+    process.stdout.write(JSON.stringify(payload));
+  '
+}
+
+read_status_field() {
+  PAPERCLIP_HELPER_BODY="$1" node -e '
+    try {
+      const parsed = JSON.parse(process.env.PAPERCLIP_HELPER_BODY ?? "");
+      process.stdout.write(typeof parsed.status === "string" ? parsed.status : "");
+    } catch {
+      process.stdout.write("");
+    }
+  '
+}
+
+payload="$(build_payload)"
 
 if [[ "$dry_run" == "1" ]]; then
   printf '%s\n' "$payload"
@@ -136,7 +155,7 @@ while :; do
       exit 1
     fi
     if [[ -n "$status" ]]; then
-      returned_status="$(jq -r '.status // empty' <<<"$body" 2>/dev/null || true)"
+      returned_status="$(read_status_field "$body" 2>/dev/null || true)"
       if [[ "$returned_status" != "$status" ]]; then
         printf 'Issue update FAILED: server echoed status %s instead of requested %s.\n' "${returned_status:-<none>}" "$status" >&2
         printf '%s\n' "$body" >&2

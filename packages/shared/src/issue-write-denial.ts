@@ -272,8 +272,9 @@ export function describeIssueWriteDenial(
 
     case "cross_issue_influence_run_context_required": {
       // One code covers three refusals, so when the caller knows which one fired
-      // the remedy has to name *that* one's fix first: telling an agent whose run
-      // id was already accepted to resend the header is the loop HER-3 documented.
+      // the remedy has to name *that* one's fix first: two of the three arrive
+      // after the server already read a well-formed run id, and telling those
+      // callers to resend the header is a retry loop that can never exit.
       // Each reason therefore gets its own sentence. A caller that omits the reason
       // keeps the combined wording, which stays true whichever cause fired.
       const runReason = context.runContextReason;

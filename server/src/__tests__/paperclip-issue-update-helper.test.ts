@@ -11,7 +11,15 @@ import { afterEach, describe, expect, it } from "vitest";
 // classify failures (retry connection-level faults and 5xx, never retry a
 // definitive 4xx), and must stop at two attempts total to honor the shared
 // bounded-write-retry rule.
-const HELPER_PATH = path.resolve("scripts/paperclip-issue-update.sh");
+//
+// Resolve the helper from this file, not from the process cwd: the repo runs
+// vitest from the root, but invoking it from server/ is common and used to make
+// every case here fail with exit 127 -- bash could not open the relative path,
+// which reads like a broken helper rather than a wrong working directory.
+const HELPER_PATH = path.resolve(
+  import.meta.dirname,
+  "../../../scripts/paperclip-issue-update.sh",
+);
 
 interface HelperResult {
   code: number | null;

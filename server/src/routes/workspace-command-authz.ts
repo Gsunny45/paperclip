@@ -74,15 +74,44 @@ export function assertNoAgentHostWorkspaceCommandMutation(req: Request, paths: s
   );
 }
 
+// The local adapters (claude_local, codex_local, opencode_local, grok_local,
+// pi_local, kimi_local, gemini_local) read these keys straight off the adapter
+// config and hand them to the host process spawn: `command` is the executable
+// (`asString(config.command, ...)`), and `extraArgs` composes its argv. On
+// sandbox/remote execution targets `command` is additionally shell-wrapped, so
+// it is a direct host-command vector. These are host-executed in exactly the
+// sense `assertNoAgentHostWorkspaceCommandMutation` guards against, so an agent
+// actor must not be able to repoint them -- the same protection already applied
+// to `workspaceStrategy.*Command`.
+//
+// `env` is intentionally NOT collected here: agents legitimately deliver their
+// own credentials through `adapterConfig.env`, which has its own secret
+// redaction handling. Blanket-blocking it would break that path. (LD_PRELOAD /
+// NODE_OPTIONS-style env abuse is a separate, narrower concern tracked apart
+// from this guard.)
+function collectAdapterSpawnCommandPaths(adapterConfig: Record<string, unknown>, prefix: string): string[] {
+  const paths: string[] = [];
+  if (hasOwn(adapterConfig, "command")) {
+    paths.push(prefixPath(prefix, "command"));
+  }
+  if (hasOwn(adapterConfig, "extraArgs")) {
+    paths.push(prefixPath(prefix, "extraArgs"));
+  }
+  return paths;
+}
+
 export function collectAgentAdapterWorkspaceCommandPaths(
   adapterConfig: unknown,
   prefix = "adapterConfig",
 ): string[] {
   if (!isRecord(adapterConfig)) return [];
-  return collectWorkspaceStrategyCommandPaths(
-    adapterConfig.workspaceStrategy,
-    `${prefix}.workspaceStrategy`,
-  );
+  return [
+    ...collectAdapterSpawnCommandPaths(adapterConfig, prefix),
+    ...collectWorkspaceStrategyCommandPaths(
+      adapterConfig.workspaceStrategy,
+      `${prefix}.workspaceStrategy`,
+    ),
+  ];
 }
 
 export function collectProjectExecutionWorkspaceCommandPaths(policy: unknown): string[] {
@@ -140,6 +169,16 @@ export function collectIssueWorkspaceCommandPaths(input: {
   if (isRecord(input.assigneeAdapterOverrides)) {
     const adapterConfig = input.assigneeAdapterOverrides.adapterConfig;
     if (isRecord(adapterConfig)) {
+      // Issue-scoped overrides are spread over the agent's own adapter config
+      // to build the run config the adapter spawns from, so the spawn keys need
+      // the same guard they get on `PATCH /api/agents/:id`. Without this the
+      // agent-route guard is just bypassable through an issue override.
+      paths.push(
+        ...collectAdapterSpawnCommandPaths(
+          adapterConfig,
+          "assigneeAdapterOverrides.adapterConfig",
+        ),
+      );
       paths.push(
         ...collectWorkspaceStrategyCommandPaths(
           adapterConfig.workspaceStrategy,

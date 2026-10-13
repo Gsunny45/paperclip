@@ -104,20 +104,93 @@ export function sandboxProviderPluginRemedy(pluginStatus: string): string {
   }
 }
 
+// A host spawn failure names the executable that could not be resolved, and that
+// name is the whole repair instruction: the operator either installs the binary
+// or repairs the adapter command/PATH on the agent host. The message is produced
+// verbatim by `ensureAdapterExecutionTargetCommandResolvable`
+// (packages/adapter-utils/src/server-utils.ts), so the shape is ours to match.
+//
+// Only the quoted executable token is extracted, never the surrounding failure
+// text (the recovery notice deliberately withholds that from the issue thread),
+// and the capture is restricted to a conservative command shape so a run that
+// echoes arbitrary text through this message cannot push prose into a
+// board-facing notice.
+const MISSING_SPAWN_COMMAND_RE =
+  /Command not found in PATH:\s*"([A-Za-z0-9._+/-]{1,64})"/i;
+
+export function readMissingSpawnCommand(
+  run: { error?: string | null; errorCode?: string | null } | null | undefined,
+): string | null {
+  const error = [run?.errorCode ?? "", run?.error ?? ""].join("\n");
+  const match = error.match(MISSING_SPAWN_COMMAND_RE)?.[1] ?? null;
+  return match;
+}
+
+/**
+ * The board-facing next action for a `configuration_incomplete` escalation.
+ * The failure itself names the repair, so the copy is chosen from the same two
+ * signals the seed reads: an executable the host could not spawn is repaired by
+ * installing that command (or fixing the adapter command/PATH), an unavailable
+ * AI connection by reconnecting it, and anything else by binding the secret the
+ * failure names. Kept here, in the leaf notice module, so the escalation notice
+ * row and the recovery action's recorded `nextAction` cannot drift apart.
+ */
+export function configurationIncompleteNextAction(input: {
+  configurationIncomplete?: Record<string, unknown> | null;
+  missingSpawnCommand?: string | null;
+}): string {
+  if (input.missingSpawnCommand) {
+    return (
+      `Board operator: the agent host could not spawn the adapter command \`${input.missingSpawnCommand}\`; ` +
+      "install it or repair the adapter command/PATH on that host, then explicitly retry the original owner or reassign."
+    );
+  }
+  const reason = readNonEmptyStringField(input.configurationIncomplete, "reason");
+  if (reason === "ai_connection_unavailable") {
+    return "Reconnect the selected AI account or choose an available connection, then continue the task.";
+  }
+  if (reason === SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON) {
+    const pluginStatus = readNonEmptyStringField(input.configurationIncomplete, "pluginStatus") ?? "error";
+    return (
+      "Board operator: the sandbox provider plugin named in the run failure is not ready; " +
+      `${sandboxProviderPluginRemedy(pluginStatus)}, then explicitly retry the original owner or reassign.`
+    );
+  }
+  return "Board operator: bind the missing secret(s) named in the run failure, then explicitly retry the original owner or reassign.";
+}
+
 /**
  * Seed for a `configuration_incomplete` escalation. `configurationIncomplete`
  * is the structured payload the failed run recorded in `resultJson`; the body
  * names the specific gap for the reasons this notice knows, and falls back to
  * the secret/env-binding wording (the original and most common reason).
+ *
+ * `missingSpawnCommand` is the second, payload-less shape of the same family:
+ * the host could not resolve the adapter executable, so the run recorded no
+ * structured gap at all. It is checked first because that failure has no
+ * `configurationIncomplete` payload to describe it and would otherwise fall
+ * through to the secret-binding copy, which names the wrong repair.
  */
 export function buildConfigurationIncompleteRecoveryNoticeSeed(
   configurationIncomplete?: Record<string, unknown> | null,
+  missingSpawnCommand?: string | null,
 ): StrandedRecoveryNoticeSeed {
+  if (missingSpawnCommand) {
+    return {
+      body:
+        `Paperclip could not start the adapter because the agent host could not resolve the command \`${missingSpawnCommand}\`. ` +
+        "Runs will keep failing the same way until it is installed or the adapter command/PATH is repaired. " +
+        "Moving it to `blocked` so an operator can install the command before resuming.",
+      title: "Configuration incomplete",
+      tone: "danger",
+      nextAction: configurationIncompleteNextAction({ missingSpawnCommand }),
+    };
+  }
   if (readNonEmptyStringField(configurationIncomplete, "reason") === "ai_connection_unavailable") {
     return {
       title: "AI connection needs attention",
       body: "This task paused because its selected AI account is unavailable. Reconnect the account or choose an available connection to continue.",
-      nextAction: "Reconnect the selected AI account or choose an available connection, then continue the task.",
+      nextAction: configurationIncompleteNextAction({ configurationIncomplete }),
       tone: "danger",
     };
   }
@@ -132,6 +205,9 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
         "before resuming.",
       title: "Configuration incomplete",
       tone: "danger",
+      nextAction:
+        `Board operator: the sandbox provider plugin named in the run failure is not ready; ` +
+        `${sandboxProviderPluginRemedy(pluginStatus)}, then explicitly retry the original owner or reassign.`,
     };
   }
   return {
@@ -140,6 +216,8 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
       "Moving it to `blocked` so an operator can bind the missing secret(s) before resuming.",
     title: "Configuration incomplete",
     tone: "danger",
+    nextAction:
+      "Board operator: bind the missing secret(s) named in the run failure, then explicitly retry the original owner or reassign.",
   };
 }
 

@@ -8,6 +8,8 @@ import {
   buildImmediateExecutionPathRecoveryNoticeSeed,
   buildStrandedRecoveryEscalationNotice,
   buildWorkspaceValidationRecoveryNoticeSeed,
+  configurationIncompleteNextAction,
+  readMissingSpawnCommand,
 } from "./stranded-notice.js";
 
 function allRows(metadata: { sections: Array<{ rows: unknown[] }> }) {
@@ -261,4 +263,67 @@ it("names the unavailable AI account instead of suggesting secret bindings", () 
   expect(notice.title).toBe("AI connection needs attention");
   expect(notice.body).toContain("Reconnect the account");
   expect(notice.body).not.toContain("secret/env");
+});
+
+// A host spawn failure is the payload-less member of the configuration_incomplete
+// family: the run records no `configurationIncomplete` object, only the adapter
+// error. Escalating it with the secret-binding copy would name the wrong repair,
+// so the executable is read off the run row and named instead. The exact string
+// below is the one `ensureAdapterExecutionTargetCommandResolvable`
+// (packages/adapter-utils/src/server-utils.ts) produces, and the real error run
+// 89480787 carried before it stranded HER-15 for six days.
+describe("missing spawn command in a configuration_incomplete escalation", () => {
+  const spawnError = 'Command not found in PATH: "opencode"';
+
+  it("extracts the executable token from the run error", () => {
+    expect(readMissingSpawnCommand({ error: spawnError, errorCode: "adapter_failed" })).toBe("opencode");
+  });
+
+  it("reads the token from the error code channel too, and returns null without one", () => {
+    expect(readMissingSpawnCommand({ error: null, errorCode: spawnError })).toBe("opencode");
+    expect(readMissingSpawnCommand({ error: "some other adapter failure", errorCode: "adapter_failed" })).toBeNull();
+    expect(readMissingSpawnCommand(null)).toBeNull();
+    expect(readMissingSpawnCommand(undefined)).toBeNull();
+  });
+
+  it("only accepts a conservative command shape, so failure prose cannot reach a board notice", () => {
+    // An unquoted or over-long capture is not a command name; it is text that
+    // happened to follow the marker, and it must not be echoed to the board.
+    expect(readMissingSpawnCommand({ error: "Command not found in PATH: opencode", errorCode: null })).toBeNull();
+    expect(
+      readMissingSpawnCommand({ error: `Command not found in PATH: "${"a".repeat(65)}"`, errorCode: null }),
+    ).toBeNull();
+    expect(readMissingSpawnCommand({ error: 'Command not found in PATH: "op encode"', errorCode: null })).toBeNull();
+  });
+
+  it("names the command in both the notice body and the recorded next action", () => {
+    const seed = buildConfigurationIncompleteRecoveryNoticeSeed(null, "opencode");
+    expect(seed.title).toBe("Configuration incomplete");
+    expect(seed.tone).toBe("danger");
+    expect(seed.body).toContain("`opencode`");
+    expect(seed.body).toContain("could not resolve the command");
+    expect(seed.nextAction).toContain("`opencode`");
+    expect(seed.nextAction).toContain("repair the adapter command/PATH");
+    // The wrong repair the un-wired path would have emitted:
+    expect(seed.body).not.toContain("secret/env bindings");
+    expect(seed.nextAction).not.toContain("bind the missing secret(s)");
+  });
+
+  it("reports the command ahead of every other configuration gap", () => {
+    // A host failure carries no `configurationIncomplete` payload, so the two
+    // signals are mutually exclusive in practice; when both are present the
+    // resolved command is the one the operator can act on.
+    const seed = buildConfigurationIncompleteRecoveryNoticeSeed(
+      { reason: "webhook_secret_missing" },
+      "opencode",
+    );
+    expect(seed.body).toContain("`opencode`");
+    expect(seed.nextAction).toContain("`opencode`");
+  });
+
+  it("keeps the existing copy when no command was named", () => {
+    expect(configurationIncompleteNextAction({ missingSpawnCommand: null })).toContain("bind the missing secret(s)");
+    expect(configurationIncompleteNextAction({})).toContain("bind the missing secret(s)");
+    expect(buildConfigurationIncompleteRecoveryNoticeSeed(null, null).body).toContain("secret/env bindings");
+  });
 });

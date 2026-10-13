@@ -492,6 +492,7 @@ import {
   buildExecutionReviewParticipantRecoveryNoticeSeed,
   buildImmediateExecutionPathRecoveryNoticeSeed,
   buildWorkspaceValidationRecoveryNoticeSeed,
+  readMissingSpawnCommand,
   SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON,
   type StrandedRecoveryNoticeSeed,
 } from "./recovery/stranded-notice.js";
@@ -9578,6 +9579,10 @@ export function heartbeatService(
       return {
         notice: buildConfigurationIncompleteRecoveryNoticeSeed(
           Object.keys(configurationIncomplete).length > 0 ? configurationIncomplete : null,
+          // A host spawn failure records no `configurationIncomplete` payload; the
+          // executable name in the run's error is the only specific signal, so it
+          // is read straight off the run row the notice is built from.
+          readMissingSpawnCommand(input.runRow),
         ),
         recoveryCause: CONFIGURATION_INCOMPLETE_RECOVERY_CAUSE,
       };

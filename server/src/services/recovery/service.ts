@@ -117,11 +117,12 @@ import {
   type SuccessfulRunHandoffNotice,
 } from "./successful-run-handoff.js";
 import {
-  SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON,
-  sandboxProviderPluginRemedy,
+  buildConfigurationIncompleteRecoveryNoticeSeed,
   buildExecutionReviewParticipantRecoveryNoticeSeed,
   buildExecutionReviewParticipantUnavailableNoticeSeed,
   buildStrandedRecoveryEscalationNotice,
+  configurationIncompleteNextAction,
+  readMissingSpawnCommand,
   type StrandedRecoveryNoticeSeed,
 } from "./stranded-notice.js";
 import {
@@ -415,7 +416,7 @@ function readWorkspaceValidationFingerprint(
 }
 
 function readConfigurationIncompletePayload(
-  latestRun: LatestIssueRun,
+  latestRun: Pick<NonNullable<LatestIssueRun>, "resultJson"> | null,
 ): Record<string, unknown> | null {
   const payload = parseObject(
     parseObject(latestRun?.resultJson).configurationIncomplete,
@@ -446,23 +447,19 @@ function summarizeRunFailureForIssueComment(run: LatestIssueRun) {
   return null;
 }
 
-// A host spawn failure names the executable that could not be resolved, and that
-// name is the whole repair instruction: the operator either installs the binary
-// or repairs the adapter command/PATH on the agent host. The message is produced
-// verbatim by `ensureAdapterExecutionTargetCommandResolvable`
-// (packages/adapter-utils/src/server-utils.ts).
-//
-// Only the quoted executable token is extracted, never the surrounding failure
-// text (the recovery notice deliberately withholds that from the issue thread),
-// and the capture is restricted to a conservative command shape so an adapter
-// that echoes arbitrary text through this message cannot push prose into a
-// board-facing next action.
-const MISSING_SPAWN_COMMAND_RE =
-  /Command not found in PATH:\s*"([A-Za-z0-9._+/-]{1,64})"/i;
-
-function readMissingSpawnCommand(latestRun: LatestIssueRun) {
-  const error = [latestRun?.errorCode ?? "", latestRun?.error ?? ""].join("\n");
-  return readNonEmptyString(error.match(MISSING_SPAWN_COMMAND_RE)?.[1] ?? null);
+// The board-facing next action for a `configuration_incomplete` escalation,
+// read off the same run row the escalation notice is built from. The copy itself
+// lives in the leaf notice module (`configurationIncompleteNextAction`) so this
+// recorded `nextAction` and the notice row an operator sees cannot drift apart;
+// both signals it needs — the structured `configurationIncomplete` payload and
+// the executable a host spawn failure named — come from that one run.
+export function buildConfigurationIncompleteNextAction(
+  latestRun: LatestIssueRun,
+): string {
+  return configurationIncompleteNextAction({
+    configurationIncomplete: readConfigurationIncompletePayload(latestRun),
+    missingSpawnCommand: readMissingSpawnCommand(latestRun),
+  });
 }
 
 function didAutomaticRecoveryFail(
@@ -2530,17 +2527,7 @@ export function recoveryService(
                       ? "Board operator: repair the project workspace repository URL or clone access, or configure a local checkout cwd, then explicitly retry or reassign."
                       : "Board operator: repair the source task workspace link, project workspace cwd, or git checkout, then explicitly retry or reassign."
                   : recoveryCause === "configuration_incomplete"
-                    ? readConfigurationIncompletePayload(input.latestRun)?.reason === "ai_connection_unavailable"
-                      ? "Reconnect the selected AI account or choose an available connection, then continue the task."
-                      : readConfigurationIncompletePayload(input.latestRun)
-                        ?.reason === SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON
-                      ? `Board operator: the sandbox provider plugin named in the run failure is not ready; ${sandboxProviderPluginRemedy(
-                          readNonEmptyString(
-                            readConfigurationIncompletePayload(input.latestRun)
-                              ?.pluginStatus,
-                          ) ?? "error",
-                        )}, then explicitly retry the original owner or reassign.`
-                      : "Board operator: bind the missing secret(s) named in the run failure, then explicitly retry the original owner or reassign."
+                    ? buildConfigurationIncompleteNextAction(input.latestRun)
                     : recoveryCause === "execution_review_participant_recovery"
                       ? "Board operator: repair the failed review participant path, restore a live reviewer, explicitly reassign, or record an intentional resolution."
                       : "Board operator: inspect the evidence, repair the runtime if appropriate, then explicitly retry the original owner, reassign, or intentionally resolve the task.",

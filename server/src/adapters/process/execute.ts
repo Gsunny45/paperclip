@@ -43,9 +43,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   // and openclaw-gateway already forward it; process did not. The run's context is the
   // authority: an issue-bound wake (wakeReason "issue_assigned") carries taskId/issueId,
   // while a timer or manual wake carries neither and correctly gets no variable.
-  const wakeTaskId = asString(ctx.context?.taskId) ?? asString(ctx.context?.issueId) ?? "";
+  const wakeTaskId =
+    asString(ctx.context?.taskId, "") || asString(ctx.context?.issueId, "");
   if (wakeTaskId) env.PAPERCLIP_TASK_ID = wakeTaskId;
-  const wakeReason = asString(ctx.context?.wakeReason);
+  const wakeReason = asString(ctx.context?.wakeReason, "");
   if (wakeReason) env.PAPERCLIP_WAKE_REASON = wakeReason;
   if (authToken) env.PAPERCLIP_API_KEY = authToken;
   // runtimeEnv is only used to resolve the command path and log HOME below;

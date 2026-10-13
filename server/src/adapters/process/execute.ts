@@ -36,6 +36,17 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     env[k] = v;
   }
   env.PAPERCLIP_RUN_ID = runId;
+  // Forward the task this run is bound to. Without this the child sees no
+  // PAPERCLIP_TASK_ID, so any adapter that needs to know "which issue am I working on"
+  // has to guess — which is how the lane heartbeat re-derived the wrong issue and had
+  // every reply refused as a cross-issue write (2026-10-12). acpx-engine, cursor-cloud
+  // and openclaw-gateway already forward it; process did not. The run's context is the
+  // authority: an issue-bound wake (wakeReason "issue_assigned") carries taskId/issueId,
+  // while a timer or manual wake carries neither and correctly gets no variable.
+  const wakeTaskId = asString(ctx.context?.taskId) ?? asString(ctx.context?.issueId) ?? "";
+  if (wakeTaskId) env.PAPERCLIP_TASK_ID = wakeTaskId;
+  const wakeReason = asString(ctx.context?.wakeReason);
+  if (wakeReason) env.PAPERCLIP_WAKE_REASON = wakeReason;
   if (authToken) env.PAPERCLIP_API_KEY = authToken;
   // runtimeEnv is only used to resolve the command path and log HOME below;
   // the child env is built inside runChildProcess from

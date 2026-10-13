@@ -446,6 +446,25 @@ function summarizeRunFailureForIssueComment(run: LatestIssueRun) {
   return null;
 }
 
+// A host spawn failure names the executable that could not be resolved, and that
+// name is the whole repair instruction: the operator either installs the binary
+// or repairs the adapter command/PATH on the agent host. The message is produced
+// verbatim by `ensureAdapterExecutionTargetCommandResolvable`
+// (packages/adapter-utils/src/server-utils.ts).
+//
+// Only the quoted executable token is extracted, never the surrounding failure
+// text (the recovery notice deliberately withholds that from the issue thread),
+// and the capture is restricted to a conservative command shape so an adapter
+// that echoes arbitrary text through this message cannot push prose into a
+// board-facing next action.
+const MISSING_SPAWN_COMMAND_RE =
+  /Command not found in PATH:\s*"([A-Za-z0-9._+/-]{1,64})"/i;
+
+function readMissingSpawnCommand(latestRun: LatestIssueRun) {
+  const error = [latestRun?.errorCode ?? "", latestRun?.error ?? ""].join("\n");
+  return readNonEmptyString(error.match(MISSING_SPAWN_COMMAND_RE)?.[1] ?? null);
+}
+
 function didAutomaticRecoveryFail(
   latestRun: LatestIssueRun,
   expectedRetryReason:

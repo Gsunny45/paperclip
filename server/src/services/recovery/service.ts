@@ -522,6 +522,11 @@ const PROVIDER_QUOTA_ERROR_RE =
   /(?:you(?:'|’)ve hit your (?:\w+ )?limit|usage limit(?: reached| exceeded)?|provider quota|quota (?:limit )?exceeded|model (?:is )?at capacity)/i;
 const CONFIGURATION_INCOMPLETE_ERROR_RE =
   /(?:model_not_found|model [^\n]{0,120} not found|missing (?:api )?(?:key|credentials?)|credentials? (?:are |is )?missing|no (?:api )?(?:key|credentials?) (?:was |were )?(?:found|configured|provided)|api key (?:is )?(?:not set|unavailable))/i;
+// A missing executable is as permanent as a missing model or credential: asking
+// the same host to retry cannot conjure the binary. It is produced verbatim by
+// `ensureAdapterExecutionTargetCommandResolvable`
+// (packages/adapter-utils/src/server-utils.ts), so the shape is ours to match.
+const SPAWN_COMMAND_MISSING_ERROR_RE = /Command not found in PATH:/i;
 
 export type AdapterFailureRecoveryClassification =
   | { kind: "provider_quota"; retryAt: Date; parsedResetTime: boolean }
@@ -632,7 +637,8 @@ export function classifyAdapterFailureForRecovery(
   ].join("\n");
   if (
     latestRun.errorCode === "configuration_incomplete" ||
-    CONFIGURATION_INCOMPLETE_ERROR_RE.test(error)
+    CONFIGURATION_INCOMPLETE_ERROR_RE.test(error) ||
+    SPAWN_COMMAND_MISSING_ERROR_RE.test(error)
   ) {
     return { kind: "configuration_incomplete" };
   }

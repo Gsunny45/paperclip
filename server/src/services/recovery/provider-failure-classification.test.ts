@@ -125,6 +125,47 @@ describe("classifyAdapterFailureForRecovery", () => {
     })).toEqual({ kind: "configuration_incomplete" });
   });
 
+  it("classifies a missing spawn command as configuration, matching the model/key arms", () => {
+    // The message is produced verbatim by
+    // `ensureAdapterExecutionTargetCommandResolvable`
+    // (packages/adapter-utils/src/server-utils.ts), so it has a fixed shape.
+    // HER-25: this exact string was run 89480787's error, and it stranded HER-15
+    // for six days with `escalated=0` because it classified as null.
+    expect(classifyAdapterFailureForRecovery({
+      errorCode: "adapter_failed",
+      error: 'Command not found in PATH: "opencode"',
+      resultJson: null,
+    })).toEqual({ kind: "configuration_incomplete" });
+  });
+
+  it("keeps the three permanent-failure families on the same configuration path", () => {
+    const cases: Array<[string, string]> = [
+      ["missing model", "model gpt-9 not found"],
+      ["missing credential", "missing api key"],
+      ["missing executable", 'Command not found in PATH: "opencode"'],
+    ];
+    for (const [label, error] of cases) {
+      expect(
+        classifyAdapterFailureForRecovery({
+          errorCode: "adapter_failed",
+          error,
+          resultJson: null,
+        }),
+        label,
+      ).toEqual({ kind: "configuration_incomplete" });
+    }
+  });
+
+  it("does not classify a spawn message carried by an unrelated error code", () => {
+    // The adapter-family guard runs before every arm; a spawn message arriving on
+    // a non-adapter code stays unrecognised rather than silently escalating.
+    expect(classifyAdapterFailureForRecovery({
+      errorCode: "timeout",
+      error: 'Command not found in PATH: "opencode"',
+      resultJson: null,
+    })).toBeNull();
+  });
+
   it("ignores quota-like text from non-adapter failures", () => {
     expect(classifyAdapterFailureForRecovery({
       errorCode: "timeout",

@@ -121,6 +121,11 @@ import {
   loadWithoutCoordinatedShutdownSignalHooks,
 } from "./shutdown.js";
 import { initializeCloudRuntimeIdentity } from "./services/cloud-runtime-identity.js";
+import {
+  isDevWatchLeafProcess,
+  resolveShutdownInterruptionCause,
+  type ShutdownInterruptionCause,
+} from "./dev-reload.js";
 import { systemdNotify } from "./services/systemd-notify.js";
 import { flushInFlightRunLogMirrors } from "./services/run-log-store.js";
 import {
@@ -1130,11 +1135,13 @@ async function startServerWithDatabaseTeardown(
   let drainHeartbeatRunsForShutdown: ((
     signal: "SIGINT" | "SIGTERM",
     runIds?: readonly string[] | null,
+    interruptionCause?: ShutdownInterruptionCause,
   ) => Promise<unknown>) | null = null;
   let drainHeartbeatExecutionFinalizers: (() => Promise<void>) | null = null;
   let prepareHotRestartShutdown: ((signal: "SIGINT" | "SIGTERM") => Promise<{
     skipDrain: boolean;
     drainRunIds?: string[];
+    mode?: string | null;
   }>) | null = null;
   let heartbeatSchedulerStopped = false;
   let heartbeatSchedulerInterval: ReturnType<typeof setInterval> | null = null;
@@ -1297,8 +1304,10 @@ async function startServerWithDatabaseTeardown(
     const retentionExecutor = decisionRetentionService(db as any, {
       notifyOriginAgent: createDecisionRetentionNotifyOriginAgent(heartbeat.wakeup),
     });
-    drainHeartbeatRunsForShutdown = (signal, runIds) => (
-      heartbeat.drainRunningRunsForShutdown(signal, new Date(), runIds)
+    drainHeartbeatRunsForShutdown = (signal, runIds, interruptionCause) => (
+      heartbeat.drainRunningRunsForShutdown(signal, new Date(), runIds, {
+        interruptionCause,
+      })
     );
     drainHeartbeatExecutionFinalizers = () =>
       heartbeat.drainActiveRunExecutions();
@@ -1949,7 +1958,15 @@ async function startServerWithDatabaseTeardown(
 
     if (!skipHeartbeatDrain && drainHeartbeatRunsForShutdown) {
       try {
-        const drain = await drainHeartbeatRunsForShutdown(signal, selectiveDrainRunIds);
+        const drain = await drainHeartbeatRunsForShutdown(
+          signal,
+          selectiveDrainRunIds,
+          resolveShutdownInterruptionCause({
+            signal,
+            isDevWatchLeaf: isDevWatchLeafProcess(),
+            hotRestartMode: heartbeatShutdown.hotRestart?.mode ?? null,
+          }),
+        );
         logger.info({ signal, drain }, "graceful heartbeat run drain complete");
       } catch (err) {
         logger.error({ err, signal }, "graceful heartbeat run drain failed");

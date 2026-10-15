@@ -75,7 +75,7 @@ export function conversationRecoveryActionPredicate() {
         and ${or(
           sql`${heartbeatRuns.resultJson}->>'conversationContinuation' = ${CONVERSATION_CONTINUATION_POLICY}`,
           eq(heartbeatRuns.status, "interrupted"),
-          inArray(heartbeatRuns.errorCode, ["process_lost", "server_shutdown_interrupted", "execution_reconciliation_required"]),
+          inArray(heartbeatRuns.errorCode, ["process_lost", "server_shutdown_interrupted", "dev_reload_interrupted", "execution_reconciliation_required"]),
           and(eq(heartbeatRuns.status, "cancelled"), sql`${heartbeatRuns.resultJson}->'executionCancellation'->>'state' = 'acknowledged'`),
         )}
     )`,

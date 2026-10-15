@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { DEV_WATCH_LEAF_ENV } from "../src/dev-reload.ts";
 import { resolveServerDevWatchIgnorePaths } from "../src/dev-watch-ignore.ts";
 import { resolveServerDevWatchIncludePaths } from "../src/dev-watch-includes.ts";
 
@@ -14,12 +15,16 @@ const ignoreArgs = resolveServerDevWatchIgnorePaths(serverRoot).flatMap((ignoreP
 // shared-package edit reloads the control plane instead of waiting for a restart.
 const includeArgs = resolveServerDevWatchIncludePaths(serverRoot).flatMap((includePath) => ["--include", includePath]);
 
+// `tsx watch` kills and respawns its own child on a file save, so the leaf
+// receives a SIGTERM that is really a reload. It hands its environment down to
+// every child it spawns, so marking it here marks the leaf too, and the server
+// can record `dev_reload_interrupted` instead of blaming a server shutdown.
 const child = spawn(
   process.execPath,
   [tsxCliPath, "watch", ...ignoreArgs, ...includeArgs, "src/index.ts"],
   {
     cwd: serverRoot,
-    env: process.env,
+    env: { ...process.env, [DEV_WATCH_LEAF_ENV]: "1" },
     stdio: "inherit",
   },
 );

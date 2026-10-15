@@ -35,6 +35,11 @@ import {
 import { executionFailureRetryCount } from "./execution-recovery-attempt.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 export { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
+import {
+  shutdownInterruptionErrorCode,
+  shutdownInterruptionMessage,
+  type ShutdownInterruptionCause,
+} from "../dev-reload.js";
 import { buildExecutionContinuation } from "./execution-continuation.js";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import { PROJECT_REPOSITORIES_DIR, readGitWorkspaceSnapshot } from "@paperclipai/adapter-utils/git-workspace-sync";
@@ -14978,7 +14983,12 @@ export function heartbeatService(
     signal: "SIGINT" | "SIGTERM",
     now = new Date(),
     runIds: readonly string[] | null = null,
+    options: { interruptionCause?: ShutdownInterruptionCause } = {},
   ) {
+    const interruptionCause: ShutdownInterruptionCause =
+      options.interruptionCause ?? "server_shutdown";
+    const interruptionErrorCode =
+      shutdownInterruptionErrorCode(interruptionCause);
     const selectedRunIds = runIds ? [...new Set(runIds)] : null;
     if (selectedRunIds?.length === 0) {
       return {
@@ -15076,7 +15086,7 @@ export function heartbeatService(
         restartSuspendedRunIds.push(run.id);
         continue;
       }
-      const message = `Interrupted by graceful server shutdown (${signal})`;
+      const message = shutdownInterruptionMessage(interruptionCause, signal);
       const running = runningProcesses.get(run.id);
       try {
         if (run.runtimeMode === "native") {
@@ -15111,12 +15121,12 @@ export function heartbeatService(
         {
           finishedAt: now,
           error: message,
-          errorCode: "server_shutdown_interrupted",
+          errorCode: interruptionErrorCode,
           signal,
           resultJson: mergeRunStopMetadataForAgent(agent, "interrupted", {
             conversationContinuationEligible: await runUsedConversationAdapter(db, run),
             resultJson: persistedCancellationResult,
-            errorCode: "server_shutdown_interrupted",
+            errorCode: interruptionErrorCode,
             errorMessage: message,
           }),
         },

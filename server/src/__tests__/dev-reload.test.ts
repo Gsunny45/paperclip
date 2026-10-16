@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  DEV_RELOAD_DRAIN_MARKER_DIR,
   DEV_RELOAD_DRAIN_MARKER_ENV,
   DEV_RELOAD_DRAIN_MARKER_FILENAME,
   DEV_WATCH_FORCE_KILL_BUDGET_MS,
@@ -112,13 +113,14 @@ describe("shutdownDrainHasHardKillDeadline", () => {
 });
 
 describe("resolveDevReloadDrainMarkerPath", () => {
-  it("defaults to the temp dir so the marker never lands in the working tree", () => {
+  it("defaults to the checkout's dev-state dir, which no environment can move", () => {
     expect(resolveDevReloadDrainMarkerPath({})).toBe(
-      path.join(os.tmpdir(), DEV_RELOAD_DRAIN_MARKER_FILENAME),
+      path.join(DEV_RELOAD_DRAIN_MARKER_DIR, DEV_RELOAD_DRAIN_MARKER_FILENAME),
     );
+    expect(DEV_RELOAD_DRAIN_MARKER_DIR.startsWith(os.tmpdir())).toBe(false);
   });
 
-  it("honours the override so two dev servers on one host do not share a marker", () => {
+  it("honours the override so two dev servers on one checkout do not share a marker", () => {
     expect(
       resolveDevReloadDrainMarkerPath({ [DEV_RELOAD_DRAIN_MARKER_ENV]: "/tmp/other.json" }),
     ).toBe("/tmp/other.json");
@@ -127,7 +129,7 @@ describe("resolveDevReloadDrainMarkerPath", () => {
   it("falls back to the default when the override is blank", () => {
     expect(
       resolveDevReloadDrainMarkerPath({ [DEV_RELOAD_DRAIN_MARKER_ENV]: "   " }),
-    ).toBe(path.join(os.tmpdir(), DEV_RELOAD_DRAIN_MARKER_FILENAME));
+    ).toBe(path.join(DEV_RELOAD_DRAIN_MARKER_DIR, DEV_RELOAD_DRAIN_MARKER_FILENAME));
   });
 });
 

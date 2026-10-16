@@ -17,8 +17,8 @@
  */
 
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 /**
  * Set by `scripts/dev-watch.ts` on the `tsx watch` child. `tsx watch` passes its
@@ -165,19 +165,51 @@ export type DevReloadDrainMarker = {
 };
 
 /**
+ * The checkout this module is running from, derived from its own location
+ * rather than from `process.cwd()` or the environment, so every process that
+ * loads this file computes the same answer.
+ */
+const DEV_RELOAD_CHECKOUT_ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "..",
+);
+
+/** The dev runner's own state directory, shared with `dev-server-status.json`. */
+export const DEV_RELOAD_DRAIN_MARKER_DIR = path.join(
+  DEV_RELOAD_CHECKOUT_ROOT,
+  ".paperclip",
+);
+
+/**
  * Where the in-flight marker lives.
  *
- * The temp directory is deliberate: the file is a two-second diagnostic, not
- * repo state, and a marker inside the working tree would show up in `git
- * status` and in every file watcher — including the one that caused the kill.
- * Set `PAPERCLIP_DEV_RELOAD_DRAIN_MARKER` when two dev servers share a host.
+ * Deliberately not the temp directory. The writer and the reader are two
+ * different processes — the leaf tsx kills, and the leaf tsx starts in its
+ * place — and `os.tmpdir()` follows `TMPDIR`, so the two can resolve different
+ * files and never meet. A Paperclip run sets `TMPDIR` to a run-owned scratch
+ * directory that is deleted when the run ends, so a dev server started from
+ * inside one writes its only evidence into a directory that will not exist at
+ * the next boot. Nothing reports that: the reporter finds no file and returns
+ * `reported: false`, which is indistinguishable from a clean drain (HER-91).
+ *
+ * `<checkout>/.paperclip` answers the two reasons the temp directory looked
+ * attractive. `.gitignore` ignores `.paperclip/`, so the marker never reaches
+ * `git status`; and `shouldTrackDevServerPath` (`scripts/dev-runner-paths.mjs`)
+ * drops every path with a `.paperclip` segment, so the change scan that drives
+ * the reload cannot see it — nor can `tsx watch`, which follows the loaded
+ * module graph plus the package `src` roots from `dev-watch-includes.ts`. It is
+ * also per checkout, so two dev servers on one host already have their own.
+ *
+ * Set `PAPERCLIP_DEV_RELOAD_DRAIN_MARKER` when two dev servers share one
+ * checkout, or whenever the next boot may not read back this path.
  */
 export function resolveDevReloadDrainMarkerPath(
   env: NodeJS.ProcessEnv = process.env,
 ): string {
   const override = env[DEV_RELOAD_DRAIN_MARKER_ENV]?.trim();
   if (override) return override;
-  return path.join(os.tmpdir(), DEV_RELOAD_DRAIN_MARKER_FILENAME);
+  return path.join(DEV_RELOAD_DRAIN_MARKER_DIR, DEV_RELOAD_DRAIN_MARKER_FILENAME);
 }
 
 export function serializeDevReloadDrainMarker(

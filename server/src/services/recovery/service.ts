@@ -132,6 +132,10 @@ import {
 import { withRecoveryContext } from "./status-only-context.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
 import {
+  buildBoardEscalationMonitorPolicy,
+  decideBoardEscalationResurface,
+} from "./board-escalation-clock.js";
+import {
   collectDispositionRepairSourceState,
   dispositionRepairDelayMs,
   DISPOSITION_REPAIR_MAX_ATTEMPTS,
@@ -2543,7 +2547,7 @@ export function recoveryService(
           },
       monitorPolicy: isProviderQuotaWait
         ? { type: "wait_recovery", retryAgentId: routing.returnOwnerAgentId }
-        : null,
+        : buildBoardEscalationMonitorPolicy({ now }),
       maxAttempts: null,
       lastAttemptAt: now,
     });
@@ -3344,6 +3348,140 @@ export function recoveryService(
     return Boolean(run || wake);
   }
 
+  /**
+   * Keep telling the board until it answers.
+   *
+   * A board-owned escalation is a hand-off to a human, and a human is not a
+   * scheduler: without a clock the row is written once and never read again,
+   * so a paused assignee leaves a `blocked` issue that *looks* escalated and
+   * silently stops moving. This re-notifies on the due tick, bounded by the
+   * reminder budget in `monitorPolicy`, and never changes ownership.
+   *
+   * The tick is claimed with a conditional update before the comment is posted,
+   * so two overlapping sweeps cannot both remind for the same interval.
+   */
+  async function resurfaceBoardOwnedEscalation(input: {
+    action: typeof issueRecoveryActions.$inferSelect;
+    issue: typeof issues.$inferSelect;
+  }): Promise<"notified" | "waiting" | "exhausted" | "claimed_elsewhere"> {
+    const now = new Date();
+    const decision = decideBoardEscalationResurface({
+      monitorPolicy: input.action.monitorPolicy,
+      now,
+      lastNotifiedAt: input.action.lastAttemptAt ?? input.action.createdAt,
+    });
+    if (!decision.due) {
+      return decision.reason === "exhausted" ? "exhausted" : "waiting";
+    }
+
+    const [claimed] = await db
+      .update(issueRecoveryActions)
+      .set({
+        monitorPolicy: decision.monitor,
+        lastAttemptAt: now,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(issueRecoveryActions.id, input.action.id),
+          eq(issueRecoveryActions.companyId, input.issue.companyId),
+          inArray(issueRecoveryActions.status, ["active", "escalated"]),
+          input.action.lastAttemptAt
+            ? eq(issueRecoveryActions.lastAttemptAt, input.action.lastAttemptAt)
+            : isNull(issueRecoveryActions.lastAttemptAt),
+        ),
+      )
+      .returning();
+    if (!claimed) return "claimed_elsewhere";
+
+    const reminder = decision.noticeNumber;
+    const maxNotices = decision.monitor.maxNotices;
+    const nextReminder = decision.monitor.nextCheckAt;
+    const recoveryActionId = input.action.id;
+
+    await issuesSvc.addComment(
+      input.issue.id,
+      [
+        "Paperclip is still waiting on a board decision for this issue.",
+        "",
+        `- Recovery action: \`${recoveryActionId}\``,
+        `- Cause: \`${input.action.cause}\``,
+        `- Escalated: \`${input.action.createdAt.toISOString()}\``,
+        `- Reminder: ${reminder} of ${maxNotices}`,
+        "- Source assignee: unchanged; recovery does not reassign, resume, or close it.",
+        nextReminder
+          ? `- Next reminder: \`${nextReminder}\``
+          : "- Next reminder: none — this is the last automatic reminder.",
+        "",
+        `Next action: ${input.action.nextAction}`,
+      ].join("\n"),
+      {},
+      {
+        authorType: "system",
+        presentation: compactRecoveryPresentation(
+          "Recovery escalation still unanswered",
+        ),
+        metadata: {
+          version: 1,
+          sourceRunId: null,
+          sections: [
+            {
+              title: "Recovery",
+              rows: [
+                {
+                  type: "key_value",
+                  label: "Recovery action",
+                  value: recoveryActionId,
+                },
+                { type: "key_value", label: "Cause", value: input.action.cause },
+                {
+                  type: "key_value",
+                  label: "Reminder",
+                  value: `${reminder} of ${maxNotices}`,
+                },
+                {
+                  type: "key_value",
+                  label: "Source assignee",
+                  value: "unchanged",
+                },
+                {
+                  type: "key_value",
+                  label: "Next reminder",
+                  value: nextReminder ?? "none",
+                },
+              ],
+            },
+          ],
+        },
+      },
+    );
+
+    await logActivity(db, {
+      companyId: input.issue.companyId,
+      actorType: "system",
+      actorId: "system",
+      agentId: null,
+      runId: null,
+      action: "issue.recovery_board_escalation_reminded",
+      entityType: "issue_recovery_action",
+      entityId: recoveryActionId,
+      details: {
+        source: "recovery.reconcile_active_recovery_actions",
+        sourceIssueId: input.issue.id,
+        sourceIdentifier: input.issue.identifier,
+        cause: input.action.cause,
+        ownerType: input.action.ownerType,
+        reminder,
+        maxNotices,
+        nextCheckAt: nextReminder,
+        sourceAssigneeAgentId: input.issue.assigneeAgentId,
+        sourceAssigneeUserId: input.issue.assigneeUserId,
+      },
+    });
+
+    return "notified";
+  }
+
   async function reconcileActiveRecoveryActions() {
     const rows = await db
       .select({ action: issueRecoveryActions, issue: issues })
@@ -3481,7 +3619,21 @@ export function recoveryService(
         continue;
       }
 
-      if (action.ownerType === "board") continue;
+      // A board-owned escalation is a hand-off to a human, not a terminal write.
+      // Only rows that actually promise a board wake get the clock; a row whose
+      // wake policy was deliberately cleared (recovery budget exhausted) stays
+      // silent by design.
+      if (action.ownerType === "board") {
+        if (wakePolicyType !== "board_escalation") continue;
+        const outcome = await resurfaceBoardOwnedEscalation({ action, issue });
+        if (outcome === "notified") {
+          result.escalated += 1;
+          result.issueIds.push(issue.id);
+        } else {
+          result.skipped += 1;
+        }
+        continue;
+      }
 
       // Legacy takeover actions remain readable and resolvable, but recovery no
       // longer schedules another agent-owned wake for them.
@@ -5926,6 +6078,7 @@ export function recoveryService(
     recordWatchdogDecision,
     scanSilentActiveRuns,
     reconcileStrandedAssignedIssues,
+    reconcileActiveRecoveryActions,
     sweepStaleIssueLocks,
     reconcileResolvedDependencyWakeBackstop,
     readRecoveryTimerIntervalMs,

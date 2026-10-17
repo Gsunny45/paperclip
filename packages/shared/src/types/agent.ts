@@ -90,6 +90,12 @@ export interface Agent {
   adapterType: AgentAdapterType;
   adapterConfig: Record<string, unknown>;
   runtimeConfig: AgentRuntimeConfig;
+  /**
+   * Present and `true` only on a restricted read, where `adapterConfig` and
+   * `runtimeConfig` are blanked because the caller may not read them. Absent
+   * means both configs are the stored ones, empty or not.
+   */
+  configRedacted?: boolean;
   defaultEnvironmentId?: string | null;
   budgetMonthlyCents: number;
   spentMonthlyCents: number;

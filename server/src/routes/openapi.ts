@@ -3132,6 +3132,8 @@ registry.registerPath({
   path: "/api/companies/{companyId}/agents",
   tags: ["agents"],
   summary: "List agents in a company",
+  description:
+    "An agent key without the `agent_config:read` grant gets every peer row with `adapterConfig` and `runtimeConfig` blanked to `{}` and `configRedacted: true`. Treat `{}` WITHOUT that flag as genuinely-empty config and `{}` WITH it as 'not shown to you' — never as evidence that an agent is unconfigured. The caller's own row is returned unblanked (same as `GET /api/agents/me`).",
   request: { params: z.object({ companyId: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
@@ -3370,6 +3372,8 @@ registry.registerPath({
   path: "/api/agents/{id}",
   tags: ["agents"],
   summary: "Get an agent",
+  description:
+    "Reading your own id returns the stored config. Reading a PEER as an agent key without the `agent_config:read` grant blanks `adapterConfig` and `runtimeConfig` to `{}` and sets `configRedacted: true`; without that flag, `{}` means the config really is empty. A board session that is a company member reads the stored config in full — the grant ladder is only consulted for agent actors.",
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
 });

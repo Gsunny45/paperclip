@@ -406,7 +406,22 @@ describe.sequential("agent permission routes", () => {
     mockLogActivity.mockResolvedValue(undefined);
   });
 
-  it("redacts agent detail for authenticated company members without agent admin permission", async () => {
+  // This test used to be named "redacts agent detail for authenticated company
+  // members without agent admin permission" and asserted `adapterConfig` and
+  // `runtimeConfig` were `{}` — but `baseAgent` already carries `{}` for both,
+  // so it passed no matter what the route did and would still pass with the
+  // redaction deleted. The route's real rule is
+  // `actorCanReadConfigurationsForCompany`, which short-circuits
+  // `if (req.actor.type === "board") return true` before the
+  // `agent_config:read` ladder, so a company member session reads the stored
+  // config in full and the grant is never consulted. Pinned here with a
+  // POPULATED config so the assertion can fail.
+  it("serves the stored agent config to a company member session without the agent config grant", async () => {
+    mockAgentService.getById.mockResolvedValue({
+      ...baseAgent,
+      adapterConfig: { command: "board-visible-command", model: "board-visible-model" },
+      runtimeConfig: { heartbeat: { enabled: true, intervalSec: 900 } },
+    });
     mockAccessService.canUser.mockResolvedValue(false);
     mockAccessService.decide.mockImplementation(async (input: { action?: string }) => ({
       allowed: input.action === "agent:read",
@@ -425,8 +440,92 @@ describe.sequential("agent permission routes", () => {
     const res = await requestApp(app, (baseUrl) => request(baseUrl).get(`/api/agents/${agentId}`));
 
     expect(res.status).toBe(200);
+    expect(res.body.adapterConfig).toMatchObject({
+      command: "board-visible-command",
+      model: "board-visible-model",
+    });
+    expect(res.body.runtimeConfig).toMatchObject({ heartbeat: { enabled: true, intervalSec: 900 } });
+    expect(res.body.configRedacted).toBeUndefined();
+  }, 20_000);
+
+  it("marks a peer agent's blanked detail so an agent key can tell redacted from unconfigured", async () => {
+    const peerAgentId = "44444444-4444-4444-8444-444444444444";
+    mockAgentService.getById.mockResolvedValue({
+      ...baseAgent,
+      id: peerAgentId,
+      name: "Peer",
+      urlKey: "peer",
+      adapterConfig: { command: "peer-command", model: "peer-model" },
+      runtimeConfig: { heartbeat: { enabled: true, intervalSec: 900 } },
+    });
+    mockAccessService.canUser.mockResolvedValue(false);
+    mockAccessService.decide.mockImplementation(async (input: { action?: string }) => ({
+      allowed: input.action === "agent:read",
+      reason: input.action === "agent:read" ? "allow_test_read" : "deny_missing_grant",
+      explanation: input.action === "agent:read" ? "Allowed by test read grant." : "Missing test grant.",
+    }));
+
+    const app = await createApp({
+      type: "agent",
+      agentId,
+      companyId,
+      companyIds: [companyId],
+      source: "agent_key",
+    });
+
+    const res = await requestApp(app, (baseUrl) => request(baseUrl).get(`/api/agents/${peerAgentId}`));
+
+    expect(res.status).toBe(200);
     expect(res.body.adapterConfig).toEqual({});
     expect(res.body.runtimeConfig).toEqual({});
+    expect(res.body.configRedacted).toBe(true);
+    expect(JSON.stringify(res.body)).not.toContain("peer-command");
+  }, 20_000);
+
+  it("keeps the caller's own row readable in an otherwise restricted agent list", async () => {
+    const peerAgentId = "44444444-4444-4444-8444-444444444444";
+    mockAgentService.list.mockResolvedValue([
+      {
+        ...baseAgent,
+        adapterConfig: { command: "own-command", model: "own-model" },
+        runtimeConfig: { heartbeat: { enabled: true, intervalSec: 900 } },
+      },
+      {
+        ...baseAgent,
+        id: peerAgentId,
+        name: "Peer",
+        urlKey: "peer",
+        adapterConfig: { command: "peer-command", model: "peer-model" },
+        runtimeConfig: { heartbeat: { enabled: false } },
+      },
+    ]);
+    mockAccessService.canUser.mockResolvedValue(false);
+    mockAccessService.decide.mockImplementation(async (input: { action?: string }) => ({
+      allowed: input.action === "agent:read",
+      reason: input.action === "agent:read" ? "allow_test_read" : "deny_missing_grant",
+      explanation: input.action === "agent:read" ? "Allowed by test read grant." : "Missing test grant.",
+    }));
+
+    const app = await createApp({
+      type: "agent",
+      agentId,
+      companyId,
+      companyIds: [companyId],
+      source: "agent_key",
+    });
+
+    const res = await requestApp(app, (baseUrl) => request(baseUrl).get(`/api/companies/${companyId}/agents`));
+
+    expect(res.status).toBe(200);
+    const own = res.body.find((row: { id: string }) => row.id === agentId);
+    const peer = res.body.find((row: { id: string }) => row.id === peerAgentId);
+    expect(own.adapterConfig).toMatchObject({ command: "own-command", model: "own-model" });
+    expect(own.runtimeConfig).toMatchObject({ heartbeat: { enabled: true, intervalSec: 900 } });
+    expect(own.configRedacted).toBeUndefined();
+    expect(peer.adapterConfig).toEqual({});
+    expect(peer.runtimeConfig).toEqual({});
+    expect(peer.configRedacted).toBe(true);
+    expect(JSON.stringify(res.body)).not.toContain("peer-command");
   }, 20_000);
 
   it("redacts env values in board agent detail responses", async () => {

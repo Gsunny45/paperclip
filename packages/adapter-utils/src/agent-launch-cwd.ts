@@ -30,6 +30,21 @@ import path from "node:path";
  */
 export const DEV_WATCH_LEAF_ENV = "PAPERCLIP_DEV_WATCH_LEAF";
 
+/**
+ * Absolute path of the checkout the dev-watch leaf serves. The leaf sets this
+ * next to {@link DEV_WATCH_LEAF_ENV}; every process it spawns inherits both.
+ *
+ * The marker alone is not enough to locate the served tree. The marker is
+ * inherited by every child — an agent's shell, a Vitest run, a git worktree —
+ * so a child that infers the served root from its *own* working directory gets
+ * the wrong answer: a run inside `<checkout>/.paperclip/worktrees/x` walks up
+ * and finds `x`'s own `pnpm-workspace.yaml`, declares the worktree itself to be
+ * "the tree the watcher reloads on", and then refuses to launch anywhere inside
+ * the one directory this module recommends. Naming the root eliminates the
+ * guess; the walk below stays as the fallback for an older watcher.
+ */
+export const DEV_WATCH_LEAF_ROOT_ENV = "PAPERCLIP_DEV_WATCH_LEAF_ROOT";
+
 /** Workspace file that marks the root of a Paperclip checkout. */
 const CHECKOUT_ROOT_MARKER = "pnpm-workspace.yaml";
 

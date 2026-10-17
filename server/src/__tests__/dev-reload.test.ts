@@ -3,6 +3,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   DEV_WATCH_LEAF_ENV,
+  DEV_WATCH_LEAF_ROOT_ENV,
   isDevWatchLeafProcess,
   resolveShutdownInterruptionCause,
   shutdownInterruptionErrorCode,
@@ -99,6 +100,16 @@ describe("scripts/dev-watch.ts", () => {
   // server: the server cannot observe the file event that precedes its death.
   it("marks the tsx watch child with the leaf marker", () => {
     expect(devWatchSource).toContain(`[DEV_WATCH_LEAF_ENV]: "1"`);
+  });
+
+  // The marker says a watcher exists; it cannot say which checkout it watches,
+  // and every child inherits it. Adapters get the absolute root named on the
+  // same spawn, so a run standing in a worktree of this checkout still resolves
+  // the served tree instead of the worktree it happens to be in.
+  it("names the checkout it serves on the same spawn", () => {
+    expect(devWatchSource).toContain("[DEV_WATCH_LEAF_ROOT_ENV]: servedCheckoutRoot");
+    expect(devWatchSource).toContain("resolveServedCheckoutRoot(serverRoot)");
+    expect(DEV_WATCH_LEAF_ROOT_ENV).toBe("PAPERCLIP_DEV_WATCH_LEAF_ROOT");
   });
 
   it("keeps inheriting the environment so the marker reaches the leaf", () => {

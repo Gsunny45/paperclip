@@ -132,6 +132,8 @@ export function resolveDevServedCheckoutRoot(
   const env = options.env ?? process.env;
   if (!isDevWatchLeafProcessEnv(env)) return null;
   const processCwd = options.processCwd ?? process.cwd();
+  const declared = trimmed(env[DEV_WATCH_LEAF_ROOT_ENV]);
+  if (declared && path.isAbsolute(declared)) return path.resolve(declared);
   return findCheckoutRoot(processCwd, options.exists);
 }
 

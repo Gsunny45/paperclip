@@ -36,6 +36,8 @@ import { executionFailureRetryCount } from "./execution-recovery-attempt.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 export { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 import {
+  DEV_WATCH_FORCE_KILL_BUDGET_MS,
+  shutdownDrainHasHardKillDeadline,
   shutdownInterruptionErrorCode,
   shutdownInterruptionMessage,
   type ShutdownInterruptionCause,
@@ -15002,6 +15004,7 @@ export function heartbeatService(
       options.interruptionCause ?? "server_shutdown";
     const interruptionErrorCode =
       shutdownInterruptionErrorCode(interruptionCause);
+    const drainStartedAt = Date.now();
     const selectedRunIds = runIds ? [...new Set(runIds)] : null;
     if (selectedRunIds?.length === 0) {
       return {
@@ -15030,6 +15033,17 @@ export function heartbeatService(
     const interruptedRunIds: string[] = [];
     const retryRunIds: string[] = [];
     const restartSuspendedRunIds: string[] = [];
+    // A `dev_reload` drain is racing an external SIGKILL timer that nothing in
+    // this process can extend. Terminating a child costs up to `graceSec` plus
+    // the supervisor's verify windows, so interleaving "kill, then write the
+    // record" with the next run can spend the whole budget waiting on a child
+    // and never reach the run that still needs its row. Record every run first,
+    // then collect the kills, so the phase that writes diagnosable state is
+    // bounded by database latency instead of by how slowly children die.
+    const recordBeforeTerminate = shutdownDrainHasHardKillDeadline(
+      interruptionCause,
+    );
+    const pendingTerminations: (() => Promise<void>)[] = [];
 
     for (const { run, agent } of activeRuns) {
       // Shutdown owns only this boot's legacy executions. Expired foreign
@@ -15111,11 +15125,25 @@ export function heartbeatService(
           });
         }
         if (running) {
-          await terminateHeartbeatRunProcess({
+          // On a `dev_reload` drain the record below has to land before tsx's
+          // SIGKILL timer can fire, and killing the child is the slow step
+          // (up to `graceSec` plus the supervisor's verify windows, per run,
+          // sequentially). Defer the kill until every run's row is durable;
+          // the provider cancel above stays inline because the record merges
+          // its outcome. Any other cause keeps the original kill-then-record
+          // order.
+          const termination = {
             pid: running.child.pid,
             processGroupId: running.processGroupId,
             graceMs: Math.max(1, running.graceSec) * 1000,
-          });
+          };
+          if (recordBeforeTerminate) {
+            pendingTerminations.push(() =>
+              terminateHeartbeatRunProcess(termination),
+            );
+          } else {
+            await terminateHeartbeatRunProcess(termination);
+          }
         }
       } finally {
         runningProcesses.delete(run.id);
@@ -15200,6 +15228,43 @@ export function heartbeatService(
         },
         "interrupted running heartbeat runs for graceful shutdown",
       );
+    }
+
+    // Second phase of a `dev_reload` drain: collect the child kills that the
+    // record phase deferred. Every interrupted row above is already durable,
+    // so a tsx SIGKILL landing from here on can only orphan a child process,
+    // never a diagnosable record. A kill that throws must not fail a drain
+    // whose records already landed; the old leaf is being replaced either way.
+    // The record phase is what races the SIGKILL timer, so measure it before
+    // the deferred kills run: a slow record phase is the operator-visible
+    // warning that the next save may not leave diagnosable rows.
+    const recordsDurableElapsedMs = Date.now() - drainStartedAt;
+    for (const terminate of pendingTerminations) {
+      try {
+        await terminate();
+      } catch (err) {
+        logger.warn(
+          { err, signal },
+          "deferred dev-reload run process termination failed",
+        );
+      }
+    }
+
+    if (recordBeforeTerminate) {
+      const warnThresholdMs = DEV_WATCH_FORCE_KILL_BUDGET_MS - 1_000;
+      if (recordsDurableElapsedMs > warnThresholdMs) {
+        logger.warn(
+          {
+            signal,
+            recordPhaseElapsedMs: recordsDurableElapsedMs,
+            forceKillBudgetMs: DEV_WATCH_FORCE_KILL_BUDGET_MS,
+            interrupted: interruptedRunIds.length,
+          },
+          "dev-reload record phase consumed most of the tsx force-kill " +
+            "budget; a slower save risks tsx logging `Process didn't exit " +
+            "in 5s. Force killing...` and SIGKILLing the leaf mid-drain",
+        );
+      }
     }
 
     return {

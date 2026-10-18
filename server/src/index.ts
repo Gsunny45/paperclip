@@ -122,7 +122,9 @@ import {
 } from "./shutdown.js";
 import { initializeCloudRuntimeIdentity } from "./services/cloud-runtime-identity.js";
 import {
+  beginDevReloadDrain,
   isDevWatchLeafProcess,
+  reportDevReloadDrainInterrupted,
   resolveShutdownInterruptionCause,
   type ShutdownInterruptionCause,
 } from "./dev-reload.js";
@@ -982,6 +984,23 @@ async function startServerWithDatabaseTeardown(
       return { userId: actor.userId, companyIds: actor.companyIds };
     },
   });
+
+  // A `dev_reload` drain that tsx SIGKILLed mid-flight leaves nothing behind
+  // inside the dying leaf: SIGKILL cannot be caught, blocked, or logged, so the
+  // only surviving evidence is the marker file the drain wrote before it began
+  // (see dev-reload.ts). The next leaf is therefore the first process able to
+  // report the kill, and it reports it here so the notice sits with the startup
+  // lines instead of being buried in later recovery output. Guarded on the leaf
+  // marker so a non-leaf process never consumes a live leaf's in-flight drain.
+  if (isDevWatchLeafProcess()) {
+    const drainInterrupted = reportDevReloadDrainInterrupted();
+    if (drainInterrupted.reported && drainInterrupted.notice) {
+      logger.warn(
+        { marker: drainInterrupted.marker },
+        `previous dev-reload drain did not finish: ${drainInterrupted.notice}`,
+      );
+    }
+  }
 
   setStartupRecoveryPhase("recovering");
   // Bind the shared HTTP/PRP listener before native startup recovery. A
@@ -1950,45 +1969,65 @@ async function startServerWithDatabaseTeardown(
       );
     }
 
+    const interruptionCause = resolveShutdownInterruptionCause({
+      signal,
+      isDevWatchLeaf: isDevWatchLeafProcess(),
+      hotRestartMode: heartbeatShutdown.hotRestart?.mode ?? null,
+    });
+
     const telemetryClient = getTelemetryClient();
     if (telemetryClient) {
       telemetryClient.stop();
       await telemetryClient.flush();
     }
 
-    if (!skipHeartbeatDrain && drainHeartbeatRunsForShutdown) {
-      try {
-        const drain = await drainHeartbeatRunsForShutdown(
-          signal,
-          selectiveDrainRunIds,
-          resolveShutdownInterruptionCause({
-            signal,
-            isDevWatchLeaf: isDevWatchLeafProcess(),
-            hotRestartMode: heartbeatShutdown.hotRestart?.mode ?? null,
-          }),
-        );
-        logger.info({ signal, drain }, "graceful heartbeat run drain complete");
-      } catch (err) {
-        logger.error({ err, signal }, "graceful heartbeat run drain failed");
-      }
-    }
+    // A `dev_reload` drain races tsx's uncatchable SIGKILL timer, so a leaf
+    // killed mid-drain would otherwise leave no trace of its own. This marker
+    // is that trace, and it is removed only once every record the drain can
+    // write is durable: a marker found by the next boot therefore means the
+    // kill won the race. `beginDevReloadDrain` returns null for every other
+    // cause, so a real shutdown is unaffected.
+    const devReloadDrainMarker = beginDevReloadDrain({
+      interruptionCause,
+      signal,
+      runIds: selectiveDrainRunIds,
+    });
 
-    if (!skipHeartbeatDrain) {
-      await drainRunExecutionFinalizersForShutdown({
-        signal,
-        drain: drainHeartbeatExecutionFinalizers,
-        log: logger,
-      });
-    }
-
-    // Whatever the drain did not finalize (timed-out runs, the hot-restart
-    // skip path) still has a local-only tail when the in-flight run-log
-    // mirror is enabled; upload those tails now so an orderly restart
-    // never loses run output. No-op when the mirror is off.
     try {
-      await flushInFlightRunLogMirrors();
-    } catch (err) {
-      logger.error({ err, signal }, "run-log in-flight mirror flush failed");
+      if (!skipHeartbeatDrain && drainHeartbeatRunsForShutdown) {
+        try {
+          const drain = await drainHeartbeatRunsForShutdown(
+            signal,
+            selectiveDrainRunIds,
+            interruptionCause,
+          );
+          logger.info({ signal, drain }, "graceful heartbeat run drain complete");
+        } catch (err) {
+          logger.error({ err, signal }, "graceful heartbeat run drain failed");
+        }
+      }
+
+      if (!skipHeartbeatDrain) {
+        await drainRunExecutionFinalizersForShutdown({
+          signal,
+          drain: drainHeartbeatExecutionFinalizers,
+          log: logger,
+        });
+      }
+
+      // Whatever the drain did not finalize (timed-out runs, the hot-restart
+      // skip path) still has a local-only tail when the in-flight run-log
+      // mirror is enabled; upload those tails now so an orderly restart
+      // never loses run output. No-op when the mirror is off.
+      try {
+        await flushInFlightRunLogMirrors();
+      } catch (err) {
+        logger.error({ err, signal }, "run-log in-flight mirror flush failed");
+      }
+    } finally {
+      // Reached on the normal path and on a thrown error alike, so a drain that
+      // failed loudly never leaves a marker that would read as a force-kill.
+      devReloadDrainMarker?.clear();
     }
 
     const appShutdown = (app as { locals?: { paperclipShutdown?: () => Promise<void> } }).locals

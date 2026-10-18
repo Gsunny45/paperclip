@@ -254,7 +254,10 @@ describeEmbeddedPostgres("board-owned escalation resurfacing", () => {
 
     expect(await reminderComments(sourceIssueId)).toHaveLength(1);
     expect(second.escalated).toBe(0);
-    expect(second.skipped).toBeGreaterThanOrEqual(1);
+    // Between ticks the row is monitored, so it lands on its own counter and
+    // `skipped` stays 0 - see the fold in `reconcileStrandedAssignedIssues`.
+    expect(second.boardEscalationWaiting).toBe(1);
+    expect(second.skipped).toBe(0);
   });
 
   it("bounds the number of reminders and then stays quiet", async () => {

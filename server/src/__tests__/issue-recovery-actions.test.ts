@@ -1242,7 +1242,15 @@ describeEmbeddedPostgres("issue recovery actions", () => {
 
     const result = await recovery.reconcileStrandedAssignedIssues();
 
-    expect(result).toMatchObject({ escalated: 1, skipped: 0 });
+    // One row, one acting counter. The board escalation this sweep wrote is
+    // stamped with a reminder clock whose first tick is in the future, so the
+    // folded `reconcileActiveRecoveryActions` pass reports it as waiting - it
+    // must not also count the row it just escalated as skipped.
+    expect(result).toMatchObject({
+      escalated: 1,
+      skipped: 0,
+      boardEscalationWaiting: 1,
+    });
     const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
     expect(updatedIssue?.status).toBe("blocked");
     const [updatedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));

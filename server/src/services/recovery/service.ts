@@ -3499,6 +3499,7 @@ export function recoveryService(
       requeued: 0,
       escalated: 0,
       resolved: 0,
+      boardEscalationWaiting: 0,
       skipped: 0,
       issueIds: [] as string[],
     };
@@ -3629,6 +3630,14 @@ export function recoveryService(
         if (outcome === "notified") {
           result.escalated += 1;
           result.issueIds.push(issue.id);
+        } else if (outcome === "waiting") {
+          // A row between ticks is being monitored, not declined. This sweep's
+          // counters are folded into `reconcileStrandedAssignedIssues`, and the
+          // escalation that pass just wrote is always `waiting` on the same
+          // sweep - counting it as `skipped` reports one row as both escalated
+          // and skipped. `exhausted` and `claimed_elsewhere` stay skips: neither
+          // can happen to a freshly written row.
+          result.boardEscalationWaiting += 1;
         } else {
           result.skipped += 1;
         }
@@ -4345,6 +4354,7 @@ export function recoveryService(
       recentProgressExempted: 0,
       operatorCancelExempted: 0,
       onboardingFirstTaskExempted: 0,
+      boardEscalationWaiting: 0,
       skipped: 0,
       issueIds: [] as string[],
     };
@@ -5371,6 +5381,7 @@ export function recoveryService(
     const activeRecovery = await reconcileActiveRecoveryActions();
     result.continuationRequeued += activeRecovery.requeued;
     result.escalated += activeRecovery.escalated;
+    result.boardEscalationWaiting += activeRecovery.boardEscalationWaiting;
     result.skipped += activeRecovery.skipped;
     result.issueIds.push(...activeRecovery.issueIds);
     result.issueIds = [...new Set(result.issueIds)];

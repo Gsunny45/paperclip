@@ -23,6 +23,15 @@
  */
 export const DEV_WATCH_LEAF_ENV = "PAPERCLIP_DEV_WATCH_LEAF";
 
+/**
+ * Absolute path of the checkout the same `tsx watch` serves, written next to the
+ * marker above. It must stay the same string as
+ * `DEV_WATCH_LEAF_ROOT_ENV` in `@paperclipai/adapter-utils/agent-launch-cwd`,
+ * which is the reader: the adapters need the path, not just "a watcher exists",
+ * because the marker alone cannot say *which* checkout is being watched.
+ */
+export const DEV_WATCH_LEAF_ROOT_ENV = "PAPERCLIP_DEV_WATCH_LEAF_ROOT";
+
 export type ShutdownInterruptionCause = "dev_reload" | "server_shutdown";
 
 export type ShutdownInterruptionErrorCode =

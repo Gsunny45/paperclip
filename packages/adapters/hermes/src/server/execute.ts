@@ -43,6 +43,13 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 
 import {
+  agentLaunchCwdRefusalMessage,
+  formatAgentLaunchCwdRejection,
+  resolveAgentLaunchCwd,
+  resolveDevServedCheckoutRoot,
+} from "@paperclipai/adapter-utils/agent-launch-cwd";
+
+import {
   HERMES_CLI,
   DEFAULT_TIMEOUT_SEC,
   DEFAULT_GRACE_SEC,
@@ -513,10 +520,31 @@ export async function execute(
   if (envCommentId) env.PAPERCLIP_WAKE_COMMENT_ID = envCommentId;
 
   // ── Resolve working directory ──────────────────────────────────────────
-  const cwd =
-    cfgString(config.cwd) || cfgString(ctx.config?.workspaceDir) || ".";
+  // Paperclip resolves a workspace for every run and records it on the run row.
+  // Honour it: the previous `"."` fallback resolved against the server's own
+  // process.cwd(), which in a dev checkout is the served tree, so the agent's
+  // first save restarted the server under every in-flight run.
+  const workspaceContext = (ctxContext.paperclipWorkspace ?? {}) as Record<string, unknown>;
+  const devServedCheckoutRoot = resolveDevServedCheckoutRoot();
+  const launchCwd = resolveAgentLaunchCwd({
+    workspaceCwd: cfgString(workspaceContext.cwd),
+    workspaceSource: cfgString(workspaceContext.source),
+    agentHome: cfgString(workspaceContext.agentHome),
+    configuredCwd: cfgString(config.cwd) || cfgString(ctx.config?.workspaceDir),
+    processCwd: process.cwd(),
+    devServedCheckoutRoot,
+  });
+  for (const rejection of launchCwd.rejections) {
+    await ctx.onLog("stdout", `[hermes] ${formatAgentLaunchCwdRejection(rejection)}\n`);
+  }
+  if (!launchCwd.cwd) {
+    const message = agentLaunchCwdRefusalMessage(launchCwd, { devServedCheckoutRoot });
+    await ctx.onLog("stderr", `[hermes] ${message}\n`);
+    throw new Error(message);
+  }
+  const cwd = launchCwd.cwd;
   try {
-    await ensureAbsoluteDirectory(cwd);
+    await ensureAbsoluteDirectory(cwd, { createIfMissing: true });
   } catch {
     // Non-fatal
   }

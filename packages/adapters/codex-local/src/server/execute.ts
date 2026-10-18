@@ -51,6 +51,13 @@ import {
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
   joinPromptSections,
 } from "@paperclipai/adapter-utils/server-utils";
+
+import {
+  agentLaunchCwdRefusalMessage,
+  formatAgentLaunchCwdRejection,
+  resolveAgentLaunchCwd,
+  resolveDevServedCheckoutRoot,
+} from "@paperclipai/adapter-utils/agent-launch-cwd";
 import {
   parseLocalProcessFilesystemScope,
   parseLocalProcessSandboxExtraPaths,
@@ -627,13 +634,36 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   });
   const targetWorkspaceRealization = executionTarget?.workspaceRealization ?? null;
   const configuredCwd = asString(config.cwd, "");
-  const useConfiguredInsteadOfAgentHome = workspaceSource === "agent_home" && configuredCwd.length > 0;
-  const effectiveWorkspaceCwd = targetWorkspaceRealization?.mode === "in_place"
-    ? targetWorkspaceRealization.authoritativeRoot
-    : useConfiguredInsteadOfAgentHome ? "" : workspaceCwd;
-  const cwd = effectiveWorkspaceCwd || configuredCwd || process.cwd();
-  const envConfig = parseObject(config.env);
   const executionTargetIsRemote = adapterExecutionTargetIsRemote(executionTarget);
+  // A remote "in_place" realization hands back the authoritative root on the
+  // other host; that root is the workspace for this run, exactly as before.
+  const realizationAuthoritativeRoot = targetWorkspaceRealization?.mode === "in_place"
+    ? targetWorkspaceRealization.authoritativeRoot
+    : "";
+  // A configured cwd still outranks the per-agent home fallback, but it can no
+  // longer aim the run at the dev checkout this server reloads on: a save there
+  // restarts the server and SIGTERMs every in-flight run. Remote execution
+  // writes on the other host, so the local watcher is not in play there.
+  const devServedCheckoutRoot = executionTargetIsRemote ? null : resolveDevServedCheckoutRoot();
+  const launchCwd = resolveAgentLaunchCwd({
+    workspaceCwd: realizationAuthoritativeRoot || workspaceCwd,
+    workspaceSource: realizationAuthoritativeRoot ? "workspace" : workspaceSource,
+    agentHome,
+    configuredCwd,
+    processCwd: process.cwd(),
+    devServedCheckoutRoot,
+  });
+  for (const rejection of launchCwd.rejections) {
+    await onLog("stdout", `[paperclip] ${formatAgentLaunchCwdRejection(rejection)}\n`);
+  }
+  if (!launchCwd.cwd) {
+    const message = agentLaunchCwdRefusalMessage(launchCwd, { devServedCheckoutRoot });
+    await onLog("stderr", `[paperclip] ${message}\n`);
+    throw new Error(message);
+  }
+  const effectiveWorkspaceCwd = launchCwd.source === "workspace" ? launchCwd.cwd : "";
+  const cwd = launchCwd.cwd;
+  const envConfig = parseObject(config.env);
   let configuredCodexHome =
     typeof envConfig.CODEX_HOME === "string" && envConfig.CODEX_HOME.trim().length > 0
       ? path.resolve(envConfig.CODEX_HOME.trim())

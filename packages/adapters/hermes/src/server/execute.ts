@@ -272,6 +272,56 @@ function cleanResponse(raw: string): string {
 // Output parsing
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Iteration-budget detection
+// ---------------------------------------------------------------------------
+
+// Hermes prints one of these banners when it stops on its agent-iteration cap
+// instead of finishing the task, and then exits non-zero. Without this, the
+// exit code is the only evidence Paperclip sees and the run is flattened into
+// `adapter_failed` — indistinguishable from a broken adapter, and eligible for
+// the transient retry ladder. Attribute the stop to the turn cap instead.
+// The trailing count is required so a transcript that merely mentions the
+// words ("we discussed the iteration budget reached last week") cannot relabel
+// a run.
+const ITERATION_BUDGET_EXHAUSTION_LINE =
+  /(?:iteration budget (?:reached|exhausted)|reached maximum iterations)\s*\(\s*\d+\s*(?:\/\s*\d+\s*)?\)/i;
+
+export const ITERATION_BUDGET_EXHAUSTED_ERROR_CODE = "max_turns_exhausted";
+
+export interface IterationBudgetExhaustion {
+  /** Iterations the agent actually used, when the banner names it. */
+  used: number | null;
+  /** The cap it hit, when the banner names it. */
+  limit: number | null;
+}
+
+export function detectIterationBudgetExhaustion(
+  stdout: string,
+  stderr: string,
+): IterationBudgetExhaustion | null {
+  let ratioLessMatch: IterationBudgetExhaustion | null = null;
+  for (const line of `${stdout}\n${stderr}`.split(/\r?\n/)) {
+    if (!ITERATION_BUDGET_EXHAUSTION_LINE.test(line)) continue;
+    const ratio = line.match(/(\d+)\s*\/\s*(\d+)/);
+    if (ratio) {
+      // Hermes prints "Reached maximum iterations (50)" just before the
+      // "Iteration budget reached (50/50)" banner, so prefer a line that
+      // actually names both numbers.
+      return { used: Number(ratio[1]), limit: Number(ratio[2]) };
+    }
+    ratioLessMatch ??= { used: null, limit: null };
+  }
+  return ratioLessMatch;
+}
+
+function describeIterationBudgetExhaustion(exhaustion: IterationBudgetExhaustion) {
+  if (exhaustion.used !== null && exhaustion.limit !== null) {
+    return `Hermes exhausted its iteration budget (${exhaustion.used}/${exhaustion.limit}) before finishing the task`;
+  }
+  return "Hermes exhausted its iteration budget before finishing the task";
+}
+
 function parseHermesOutput(stdout: string, stderr: string): ParsedOutput {
   const combined = stdout + "\n" + stderr;
   const result: ParsedOutput = {};
@@ -586,9 +636,20 @@ export async function execute(
     model,
   };
 
-  if (parsed.errorMessage) {
+  const exitCodeIsFailure =
+    !result.timedOut && typeof result.exitCode === "number" && result.exitCode !== 0;
+  const iterationBudget = exitCodeIsFailure
+    ? detectIterationBudgetExhaustion(result.stdout ?? "", result.stderr ?? "")
+    : null;
+
+  if (iterationBudget) {
+    // The agent stopped on its iteration cap, not because the adapter broke.
+    // Name the real reason so the run record and lane stats separate the two.
+    executionResult.errorCode = ITERATION_BUDGET_EXHAUSTED_ERROR_CODE;
+    executionResult.errorMessage = describeIterationBudgetExhaustion(iterationBudget);
+  } else if (parsed.errorMessage) {
     executionResult.errorMessage = parsed.errorMessage;
-  } else if (!result.timedOut && typeof result.exitCode === "number" && result.exitCode !== 0) {
+  } else if (exitCodeIsFailure) {
     executionResult.errorMessage = `Hermes exited with code ${result.exitCode}`;
   }
 
@@ -611,6 +672,12 @@ export async function execute(
     session_id: parsed.sessionId || null,
     usage: parsed.usage || null,
     cost_usd: parsed.costUsd ?? null,
+    // A run that stopped on the iteration cap records the reason here too, so
+    // the stop metadata and lane stats read the same terminal reason the run
+    // record does (the server preserves this over its own inference).
+    ...(iterationBudget
+      ? { stopReason: ITERATION_BUDGET_EXHAUSTED_ERROR_CODE, iterationBudget }
+      : {}),
   };
 
   // Store session ID for next run

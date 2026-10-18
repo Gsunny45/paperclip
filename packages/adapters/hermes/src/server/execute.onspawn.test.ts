@@ -9,6 +9,8 @@
  */
 
 import { describe, expect, it, vi, beforeEach } from "vitest";
+import os from "node:os";
+import path from "node:path";
 
 // Mock the adapter-utils server-utils module that execute.ts imports from.
 // We intercept runChildProcess so we can inspect its opts without spawning
@@ -69,6 +71,15 @@ function makeCtx(overrides: Record<string, unknown> = {}) {
         issueId: "issue-1",
         wakeReason: "manual",
         paperclipWake: null,
+        // A real run always carries the workspace Paperclip resolved for it. Without
+        // one the launch-cwd guard has to fall back to process.cwd(), and a test
+        // process spawned by the dev-watch leaf rightly refuses a cwd inside the
+        // checkout that watcher reloads on. Naming a workspace keeps this suite
+        // deterministic no matter which process starts vitest.
+        paperclipWorkspace: {
+          cwd: path.join(os.tmpdir(), "paperclip-hermes-onspawn-workspace"),
+          source: "project_primary",
+        },
       },
       onLog: vi.fn(async () => undefined),
       onMeta: vi.fn(async () => undefined),

@@ -195,6 +195,13 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     resultJson?: Record<string, unknown> | null;
     adapterType?: string;
     agentName?: string;
+    // HER-93: `issueId: null` with `wakeReason: null` seeds an issue-less
+    // automatic wake; the defaults keep the bound-run fixtures unchanged.
+    issueId?: string | null;
+    wakeReason?: string | null;
+    wakeSource?: string | null;
+    invocationSource?: string;
+    triggerDetail?: string;
   }) {
     const adapterType = input.adapterType ?? "codex_local";
     const agentName = input.agentName ?? (adapterType === "claude_local" ? "ClaudeCoder" : "CodexCoder");
@@ -227,7 +234,8 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
       id: input.runId,
       companyId: input.companyId,
       agentId: input.agentId,
-      invocationSource: "assignment",
+      invocationSource: input.invocationSource ?? "assignment",
+      ...(input.triggerDetail ? { triggerDetail: input.triggerDetail } : {}),
       status: "failed",
       error: "upstream overload",
       errorCode: input.errorCode,
@@ -244,8 +252,13 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
           : {}),
       },
       contextSnapshot: {
-        issueId: randomUUID(),
-        wakeReason: "issue_assigned",
+        ...(input.issueId === null
+          ? {}
+          : { issueId: input.issueId ?? randomUUID() }),
+        ...(input.wakeReason === null
+          ? {}
+          : { wakeReason: input.wakeReason ?? "issue_assigned" }),
+        ...(input.wakeSource ? { wakeSource: input.wakeSource } : {}),
       },
       updatedAt: input.now,
       createdAt: input.now,
@@ -318,6 +331,80 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).where(eq(heartbeatRuns.id, scheduled.run!.id));
     expect(await heartbeat.scheduleBoundedRetry(scheduled.run!.id, { now, random: () => 0 })).toMatchObject({ outcome: "retry_exhausted" });
   });
+
+  it("suppresses a transient retry for an issue-less automatic wake", async () => {
+    const runId = randomUUID(), companyId = randomUUID(), agentId = randomUUID();
+    const now = new Date("2026-10-16T09:43:52.900Z");
+    await seedRetryFixture({
+      runId, companyId, agentId, now,
+      errorCode: "provider_quota", errorFamily: "provider_quota",
+      retryNotBefore: "2026-10-16T15:00:00.000Z",
+      issueId: null, wakeReason: "heartbeat_timer", wakeSource: "timer",
+      invocationSource: "automation", triggerDetail: "system",
+    });
+    expect(await heartbeat.scheduleBoundedRetry(runId, { now, random: () => 0 }))
+      .toMatchObject({
+        outcome: "not_scheduled",
+        errorCode: "unbound_run_has_no_task_to_retry",
+        issueId: null,
+      });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId))).toHaveLength(0);
+    const events = await db
+      .select({ message: heartbeatRunEvents.message })
+      .from(heartbeatRunEvents)
+      .where(eq(heartbeatRunEvents.runId, runId));
+    expect(events.some((event) => `${event.message}`.includes("no task to retry"))).toBe(true);
+  });
+
+  it("still repairs a transient failure for an issue-less wake someone requested", async () => {
+    const runId = randomUUID(), companyId = randomUUID(), agentId = randomUUID();
+    const now = new Date("2026-10-16T09:43:52.900Z");
+    await seedRetryFixture({
+      runId, companyId, agentId, now,
+      errorCode: "provider_quota", errorFamily: "provider_quota",
+      retryNotBefore: "2030-04-22T21:00:00.000Z",
+      issueId: null, wakeReason: null,
+      invocationSource: "on_demand", triggerDetail: "manual",
+    });
+    const scheduled = await heartbeat.scheduleBoundedRetry(runId, { now, random: () => 0 });
+    expect(scheduled).toMatchObject({
+      outcome: "scheduled",
+      run: { status: "scheduled_retry", scheduledRetryAttempt: 1 },
+    });
+  });
+
+  it("suppresses a retry of an issue-less timer wake the ladder already re-armed", async () => {
+    // The live shape from HER-93: the ladder overwrites wakeReason with the
+    // retry reason but copies the failed run's `wakeSource`, so attempt 2 of an
+    // issue-less timer wake is still recognisable as an unscoped timer wake.
+    const runId = randomUUID(), companyId = randomUUID(), agentId = randomUUID();
+    const now = new Date("2026-10-16T12:30:38.721Z");
+    await seedRetryFixture({
+      runId, companyId, agentId, now,
+      errorCode: "provider_quota", errorFamily: "provider_quota",
+      retryNotBefore: "2026-10-16T15:00:00.000Z",
+      issueId: null, wakeReason: "transient_failure_retry", wakeSource: "timer",
+      invocationSource: "automation", triggerDetail: "system",
+    });
+    expect(await heartbeat.scheduleBoundedRetry(runId, { now, random: () => 0 }))
+      .toMatchObject({ outcome: "not_scheduled", errorCode: "unbound_run_has_no_task_to_retry" });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId))).toHaveLength(0);
+  });
+
+  it("still retries a timer wake that carries an issue binding", async () => {
+    const runId = randomUUID(), companyId = randomUUID(), agentId = randomUUID();
+    const now = new Date("2026-10-16T09:43:52.900Z");
+    await seedRetryFixture({
+      runId, companyId, agentId, now,
+      errorCode: "provider_quota", errorFamily: "provider_quota",
+      retryNotBefore: "2030-04-22T21:00:00.000Z",
+      wakeReason: "heartbeat_timer", wakeSource: "timer",
+      invocationSource: "timer", triggerDetail: "system",
+    });
+    expect(await heartbeat.scheduleBoundedRetry(runId, { now, random: () => 0 }))
+      .toMatchObject({ outcome: "scheduled" });
+  });
+
   it("records pre-provider quota rejection, schedules the reset-time retry, and leaves the agent idle", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();

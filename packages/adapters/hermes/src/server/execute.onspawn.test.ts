@@ -9,6 +9,8 @@
  */
 
 import { describe, expect, it, vi, beforeEach } from "vitest";
+import os from "node:os";
+import path from "node:path";
 
 // Mock the adapter-utils server-utils module that execute.ts imports from.
 // We intercept runChildProcess so we can inspect its opts without spawning
@@ -38,7 +40,7 @@ vi.mock("node:fs/promises", () => ({
   stat: vi.fn(async () => ({ isFile: () => true, isDirectory: () => false })),
 }));
 
-import { execute } from "./execute.js";
+import { execute, detectIterationBudgetExhaustion, ITERATION_BUDGET_EXHAUSTED_ERROR_CODE } from "./execute.js";
 import * as serverUtils from "@paperclipai/adapter-utils/server-utils";
 
 function makeCtx(overrides: Record<string, unknown> = {}) {
@@ -69,6 +71,15 @@ function makeCtx(overrides: Record<string, unknown> = {}) {
         issueId: "issue-1",
         wakeReason: "manual",
         paperclipWake: null,
+        // A real run always carries the workspace Paperclip resolved for it. Without
+        // one the launch-cwd guard has to fall back to process.cwd(), and a test
+        // process spawned by the dev-watch leaf rightly refuses a cwd inside the
+        // checkout that watcher reloads on. Naming a workspace keeps this suite
+        // deterministic no matter which process starts vitest.
+        paperclipWorkspace: {
+          cwd: path.join(os.tmpdir(), "paperclip-hermes-onspawn-workspace"),
+          source: "project_primary",
+        },
       },
       onLog: vi.fn(async () => undefined),
       onMeta: vi.fn(async () => undefined),
@@ -224,5 +235,122 @@ describe("hermes-local adapter onSpawn forwarding", () => {
       if (previousApiKey === undefined) delete process.env.PAPERCLIP_API_KEY;
       else process.env.PAPERCLIP_API_KEY = previousApiKey;
     }
+  });
+
+  // HER-105: a run that stops on the iteration cap used to reach Paperclip as
+  // only "Hermes exited with code 1" and was flattened to `adapter_failed`.
+  // These are the exact banners Hermes printed in the measured runs.
+  describe("iteration-budget exhaustion", () => {
+    const BUDGET_STDOUT = [
+      "Some partial work from the run",
+      "",
+      "\u26a0\ufe0f  Reached maximum iterations (50). Requesting summary...",
+      "    a summary of the work so far",
+      "",
+      "\u26a0 Iteration budget reached (50/50) \u2014 response may be incomplete",
+      "",
+      "[hermes] Exit code: 1, timed out: false",
+      "",
+    ].join("\r\n");
+
+    it("names the turn cap instead of adapter_failed for a nonzero exit", async () => {
+      vi.mocked(serverUtils.runChildProcess).mockResolvedValueOnce({
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        stdout: BUDGET_STDOUT,
+        stderr: "",
+        pid: null,
+        startedAt: null,
+      });
+
+      const { ctx } = makeCtx();
+      const result = await execute(ctx as any);
+
+      expect(result.errorCode).toBe(ITERATION_BUDGET_EXHAUSTED_ERROR_CODE);
+      expect(result.errorCode).not.toBe("adapter_failed");
+      expect(result.errorMessage).toContain("iteration budget");
+      expect(result.errorMessage).toContain("50/50");
+      // The run record's stop reason has to name the same reason the server
+      // aggregates, otherwise lane stats still read `adapter_failed`.
+      expect(result.resultJson).toMatchObject({
+        stopReason: ITERATION_BUDGET_EXHAUSTED_ERROR_CODE,
+        iterationBudget: { used: 50, limit: 50 },
+      });
+      // The partial response is still worth keeping.
+      expect(result.resultJson?.result).toContain("Some partial work");
+    });
+
+    it("beats a stderr diagnostic when the stop was the budget", async () => {
+      vi.mocked(serverUtils.runChildProcess).mockResolvedValueOnce({
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        stdout: BUDGET_STDOUT,
+        stderr: "Error: tool call failed\n",
+        pid: null,
+        startedAt: null,
+      });
+
+      const { ctx } = makeCtx();
+      const result = await execute(ctx as any);
+
+      expect(result.errorCode).toBe(ITERATION_BUDGET_EXHAUSTED_ERROR_CODE);
+      expect(result.errorMessage).toContain("iteration budget");
+    });
+
+    it("leaves an unrelated nonzero exit to the adapter-failure path", async () => {
+      vi.mocked(serverUtils.runChildProcess).mockResolvedValueOnce({
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        stdout: "starting up\r\n",
+        stderr: "",
+        pid: null,
+        startedAt: null,
+      });
+
+      const { ctx } = makeCtx();
+      const result = await execute(ctx as any);
+
+      expect(result.errorCode).toBeUndefined();
+      expect(result.errorMessage).toBe("Hermes exited with code 1");
+      expect(result.resultJson).not.toHaveProperty("stopReason");
+    });
+
+    it("does not relabel a timeout as budget exhaustion", async () => {
+      vi.mocked(serverUtils.runChildProcess).mockResolvedValueOnce({
+        exitCode: 143,
+        signal: "SIGTERM",
+        timedOut: true,
+        stdout: BUDGET_STDOUT,
+        stderr: "",
+        pid: null,
+        startedAt: null,
+      });
+
+      const { ctx } = makeCtx();
+      const result = await execute(ctx as any);
+
+      expect(result.errorCode).toBeUndefined();
+      expect(result.errorMessage).toBeUndefined();
+    });
+
+    it("recognizes each banner Hermes prints, with or without a ratio", () => {
+      expect(
+        detectIterationBudgetExhaustion("\u26a0 Iteration budget reached (50/50) \u2014 response may be incomplete", ""),
+      ).toEqual({ used: 50, limit: 50 });
+      expect(
+        detectIterationBudgetExhaustion("", "\u26a0\ufe0f Iteration budget exhausted (40/40) \u2014 asking model to summarise"),
+      ).toEqual({ used: 40, limit: 40 });
+      expect(
+        detectIterationBudgetExhaustion("\u26a0\ufe0f  Reached maximum iterations (50). Requesting summary...", ""),
+      ).toEqual({ used: null, limit: null });
+      expect(detectIterationBudgetExhaustion("all good", "no errors")).toBeNull();
+      // A tool result that merely mentions the words must not relabel the run.
+      expect(
+        detectIterationBudgetExhaustion("we discussed the iteration budget reached last week", ""),
+      ).toBeNull();
+    });
   });
 });

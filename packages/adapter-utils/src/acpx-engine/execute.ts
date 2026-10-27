@@ -44,6 +44,12 @@ import {
   type SandboxAdditionalSource,
 } from "@paperclipai/adapter-utils/execution-target";
 import { captureLocalProcess, capturedProcessExited, killCapturedLocalProcess } from "./local-process-control.js";
+import {
+  agentLaunchCwdRefusalMessage,
+  formatAgentLaunchCwdRejection,
+  resolveAgentLaunchCwd,
+  resolveDevServedCheckoutRoot,
+} from "../agent-launch-cwd.js";
 import type { DuplexLossReason } from "../duplex-observability.js";
 import { DUPLEX_CHANNEL_LOST_ERROR_CODE } from "../bridge-transport-contract.js";
 import {
@@ -1877,9 +1883,36 @@ async function buildRuntime(input: {
   const workspaceWorktreePath = asString(workspaceContext.worktreePath, "");
   const agentHome = asString(workspaceContext.agentHome, "");
   const configuredCwd = asString(config.cwd, "");
-  const useConfiguredInsteadOfAgentHome = workspaceSource === "agent_home" && configuredCwd.length > 0;
-  const effectiveWorkspaceCwd = useConfiguredInsteadOfAgentHome ? "" : workspaceCwd;
-  const cwd = effectiveWorkspaceCwd || configuredCwd || process.cwd();
+  // Resolved here, ahead of the launch directory, because a remote target writes
+  // on the other host and only a local launch can trip this process's watcher.
+  const executionTarget = readAdapterExecutionTarget({
+    executionTarget: input.ctx.executionTarget,
+    legacyRemoteExecution: input.ctx.executionTransport?.remoteExecution,
+  });
+  const remoteExecutionIdentity = adapterExecutionTargetSessionIdentity(executionTarget);
+  const executionTargetIsRemote = remoteExecutionIdentity !== null;
+  // A configured cwd still outranks the per-agent home fallback, but it can no
+  // longer aim the run at the dev checkout this server reloads on: a save there
+  // restarts the server and SIGTERMs every in-flight run.
+  const devServedCheckoutRoot = executionTargetIsRemote ? null : resolveDevServedCheckoutRoot();
+  const launchCwd = resolveAgentLaunchCwd({
+    workspaceCwd,
+    workspaceSource,
+    agentHome,
+    configuredCwd,
+    processCwd: process.cwd(),
+    devServedCheckoutRoot,
+  });
+  for (const rejection of launchCwd.rejections) {
+    await input.ctx.onLog("stdout", `[paperclip] ${formatAgentLaunchCwdRejection(rejection)}\n`);
+  }
+  if (!launchCwd.cwd) {
+    const message = agentLaunchCwdRefusalMessage(launchCwd, { devServedCheckoutRoot });
+    await input.ctx.onLog("stderr", `[paperclip] ${message}\n`);
+    throw new Error(message);
+  }
+  const effectiveWorkspaceCwd = launchCwd.source === "workspace" ? launchCwd.cwd : "";
+  const cwd = launchCwd.cwd;
   // Referenced (additional) projects to stage into the sandbox alongside the
   // anchor workspace, read from the workspace realization record. The list is
   // empty unless run prep resolved referenced projects — gated upstream by the
@@ -1950,16 +1983,10 @@ async function buildRuntime(input: {
         (value): value is Record<string, unknown> => typeof value === "object" && value !== null,
       )
     : [];
-  const executionTarget = readAdapterExecutionTarget({
-    executionTarget: input.ctx.executionTarget,
-    legacyRemoteExecution: input.ctx.executionTransport?.remoteExecution,
-  });
-  const remoteExecutionIdentity = adapterExecutionTargetSessionIdentity(executionTarget);
   const effectiveExecutionCwd =
     remoteExecutionIdentity && typeof remoteExecutionIdentity.remoteCwd === "string"
       ? remoteExecutionIdentity.remoteCwd
       : cwd;
-  const executionTargetIsRemote = remoteExecutionIdentity !== null;
   // Merge the injected tracer + root parent-context into every step option set,
   // so each boundary span parents to the root span. With no injected trace
   // context both fields are no-ops and the span path stays inert.

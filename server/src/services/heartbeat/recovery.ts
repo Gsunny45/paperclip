@@ -81,6 +81,13 @@ import {
 import { serverVersion } from "../../version.js";
 import { adapterExecutionControls, waitForAdapterStop } from "../adapter-execution-control.js";
 import { readRunCancellation } from "../run-cancellation.js";
+import {
+  DEV_WATCH_FORCE_KILL_BUDGET_MS,
+  shutdownDrainHasHardKillDeadline,
+  shutdownInterruptionErrorCode,
+  shutdownInterruptionMessage,
+  type ShutdownInterruptionCause,
+} from "../../dev-reload.js";
 import { allowLegacyShutdownWorkspaceCleanup, beginLegacyShutdownWorkspaceSettlement, finishLegacyShutdownWorkspaceSettlement, maintainLegacyShutdownWorkspaceSettlement, sweepLegacyShutdownWorkspaceSettlements } from "../legacy-shutdown-workspace-settlement.js";
 
 import type { environmentService } from "../environments.js";
@@ -1062,7 +1069,13 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     signal: "SIGINT" | "SIGTERM",
     now = new Date(),
     runIds: readonly string[] | null = null,
+    options: { interruptionCause?: ShutdownInterruptionCause } = {},
   ) {
+    const interruptionCause: ShutdownInterruptionCause =
+      options.interruptionCause ?? "server_shutdown";
+    const interruptionErrorCode =
+      shutdownInterruptionErrorCode(interruptionCause);
+    const drainStartedAt = Date.now();
     const selectedRunIds = runIds ? [...new Set(runIds)] : null;
     if (selectedRunIds?.length === 0) {
       return {
@@ -1091,6 +1104,16 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     const interruptedRunIds: string[] = [];
     const retryRunIds: string[] = [];
     const restartSuspendedRunIds: string[] = [];
+    // A `dev_reload` drain is racing an external SIGKILL timer that nothing in
+    // this process can extend. Terminating a child costs up to `graceSec` plus
+    // the supervisor's verify windows, so killing before writing the record can
+    // spend the whole budget waiting on a child and never reach the row. Record
+    // every run first, then collect the kills, so the phase that writes
+    // diagnosable state is bounded by database latency, not by slow children.
+    const recordBeforeTerminate = shutdownDrainHasHardKillDeadline(
+      interruptionCause,
+    );
+    const pendingTerminations: (() => Promise<void>)[] = [];
 
     const settlementDeadline = new Date(Date.now() + 30_000);
     const settlements = await Promise.allSettled(activeRuns.map(async ({ run, agent }) => {
@@ -1161,7 +1184,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         restartSuspendedRunIds.push(run.id);
         return;
       }
-      const message = `Interrupted by graceful server shutdown (${signal})`;
+      const message = shutdownInterruptionMessage(interruptionCause, signal);
       const running = runningProcesses.get(run.id);
       const control = run.runtimeMode === "legacy" ? adapterExecutionControls.get(run.id) : undefined;
       if (control) await beginLegacyShutdownWorkspaceSettlement(db, run, settlementDeadline);
@@ -1175,11 +1198,20 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           });
         }
         if (running && !control) {
-          await terminateHeartbeatRunProcess({
+          // On a `dev_reload` drain the record below has to land before tsx's
+          // SIGKILL timer can fire, and killing the child is the slow step.
+          // Defer the kill until every run's row is durable; any other cause
+          // keeps the original kill-then-record order.
+          const termination = {
             pid: running.child.pid,
             processGroupId: running.processGroupId,
             graceMs: Math.max(1, running.graceSec) * 1000,
-          });
+          };
+          if (recordBeforeTerminate) {
+            pendingTerminations.push(() => terminateHeartbeatRunProcess(termination));
+          } else {
+            await terminateHeartbeatRunProcess(termination);
+          }
         }
       } finally {
         if (!control && runningProcesses.get(run.id) === running) runningProcesses.delete(run.id);
@@ -1198,12 +1230,12 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         {
           finishedAt: now,
           error: message,
-          errorCode: "server_shutdown_interrupted",
+          errorCode: interruptionErrorCode,
           signal,
           resultJson: mergeRunStopMetadataForAgent(agent, "interrupted", {
             conversationContinuationEligible: await runUsedConversationAdapter(db, run),
             resultJson: persistedCancellationResult,
-            errorCode: "server_shutdown_interrupted",
+            errorCode: interruptionErrorCode,
             errorMessage: message,
           }),
         },
@@ -1291,6 +1323,31 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     for (const [index, settlement] of settlements.entries()) {
       if (settlement.status === "rejected") logger.warn({ runId: activeRuns[index]!.run.id,
         errorKind: "shutdown_settlement_failed" }, "Shutdown settlement failed; durable cleanup protection remains in place");
+    }
+
+    // Second phase of a `dev_reload` drain: collect the deferred child kills.
+    // Every interrupted row is already durable, so a tsx SIGKILL from here on
+    // can only orphan a child, never a diagnosable record. Measure the record
+    // phase first: a slow one warns that the next save may not leave rows.
+    const recordsDurableElapsedMs = Date.now() - drainStartedAt;
+    for (const terminate of pendingTerminations) {
+      try {
+        await terminate();
+      } catch (err) {
+        logger.warn({ err, signal }, "deferred dev-reload run process termination failed");
+      }
+    }
+    if (recordBeforeTerminate && recordsDurableElapsedMs > DEV_WATCH_FORCE_KILL_BUDGET_MS - 1_000) {
+      logger.warn(
+        {
+          signal,
+          recordPhaseElapsedMs: recordsDurableElapsedMs,
+          forceKillBudgetMs: DEV_WATCH_FORCE_KILL_BUDGET_MS,
+          interrupted: interruptedRunIds.length,
+        },
+        "dev-reload record phase consumed most of the tsx force-kill budget; a slower save " +
+          "risks tsx SIGKILLing the leaf mid-drain",
+      );
     }
 
     if (interruptedRunIds.length > 0) {

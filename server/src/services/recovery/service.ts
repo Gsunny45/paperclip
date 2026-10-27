@@ -144,11 +144,12 @@ import {
   type SuccessfulRunHandoffNotice,
 } from "./successful-run-handoff.js";
 import {
-  SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON,
-  sandboxProviderPluginRemedy,
+  buildConfigurationIncompleteRecoveryNoticeSeed,
   buildExecutionReviewParticipantRecoveryNoticeSeed,
   buildExecutionReviewParticipantUnavailableNoticeSeed,
   buildStrandedRecoveryEscalationNotice,
+  configurationIncompleteNextAction,
+  readMissingSpawnCommand,
   type StrandedRecoveryNoticeSeed,
 } from "./stranded-notice.js";
 import {
@@ -157,6 +158,10 @@ import {
 } from "./origins.js";
 import { withRecoveryContext } from "./status-only-context.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
+import {
+  buildBoardEscalationMonitorPolicy,
+  decideBoardEscalationResurface,
+} from "./board-escalation-clock.js";
 import {
   collectDispositionRepairSourceState,
   dispositionRepairIssueFields,
@@ -452,7 +457,7 @@ function readWorkspaceValidationFingerprint(
 }
 
 function readConfigurationIncompletePayload(
-  latestRun: LatestIssueRun,
+  latestRun: Pick<NonNullable<LatestIssueRun>, "resultJson"> | null,
 ): Record<string, unknown> | null {
   const payload = parseObject(
     parseObject(latestRun?.resultJson).configurationIncomplete,
@@ -481,6 +486,21 @@ function summarizeRunFailureForIssueComment(run: LatestIssueRun) {
     return " Latest retry failure details were withheld from the issue thread; inspect the linked run for evidence.";
   }
   return null;
+}
+
+// The board-facing next action for a `configuration_incomplete` escalation,
+// read off the same run row the escalation notice is built from. The copy itself
+// lives in the leaf notice module (`configurationIncompleteNextAction`) so this
+// recorded `nextAction` and the notice row an operator sees cannot drift apart;
+// both signals it needs — the structured `configurationIncomplete` payload and
+// the executable a host spawn failure named — come from that one run.
+export function buildConfigurationIncompleteNextAction(
+  latestRun: LatestIssueRun,
+): string {
+  return configurationIncompleteNextAction({
+    configurationIncomplete: readConfigurationIncompletePayload(latestRun),
+    missingSpawnCommand: readMissingSpawnCommand(latestRun),
+  });
 }
 
 function didAutomaticRecoveryFail(
@@ -564,6 +584,11 @@ const PROVIDER_QUOTA_ERROR_RE =
   /(?:you(?:'|’)ve hit your (?:\w+ )?limit|usage limit(?: reached| exceeded)?|provider quota|quota (?:limit )?exceeded|model (?:is )?at capacity)/i;
 const CONFIGURATION_INCOMPLETE_ERROR_RE =
   /(?:model_not_found|model [^\n]{0,120} not found|missing (?:api )?(?:key|credentials?)|credentials? (?:are |is )?missing|no (?:api )?(?:key|credentials?) (?:was |were )?(?:found|configured|provided)|api key (?:is )?(?:not set|unavailable))/i;
+// A missing executable is as permanent as a missing model or credential: asking
+// the same host to retry cannot conjure the binary. It is produced verbatim by
+// `ensureAdapterExecutionTargetCommandResolvable`
+// (packages/adapter-utils/src/server-utils.ts), so the shape is ours to match.
+const SPAWN_COMMAND_MISSING_ERROR_RE = /Command not found in PATH:/i;
 
 export type AdapterFailureRecoveryClassification =
   | { kind: "provider_quota"; retryAt: Date; parsedResetTime: boolean }
@@ -674,7 +699,8 @@ export function classifyAdapterFailureForRecovery(
   ].join("\n");
   if (
     latestRun.errorCode === "configuration_incomplete" ||
-    CONFIGURATION_INCOMPLETE_ERROR_RE.test(error)
+    CONFIGURATION_INCOMPLETE_ERROR_RE.test(error) ||
+    SPAWN_COMMAND_MISSING_ERROR_RE.test(error)
   ) {
     return { kind: "configuration_incomplete" };
   }
@@ -2624,21 +2650,7 @@ export function recoveryService(
                       ? "Board operator: repair the project workspace repository URL or clone access, or configure a local checkout cwd, then explicitly retry or reassign."
                       : "Board operator: repair the source task workspace link, project workspace cwd, or git checkout, then explicitly retry or reassign."
                   : recoveryCause === "configuration_incomplete"
-                    ? readConfigurationIncompletePayload(input.latestRun)?.reason === "workspace_base_ref_unresolved"
-                      ? "Check the starting branch and repository access, then repair the task’s branch and retry the original assignee."
-                      : readConfigurationIncompletePayload(input.latestRun)?.reason === "ai_connection_unavailable"
-                      ? "Reconnect the selected AI account or choose an available connection, then continue the task."
-                      : readConfigurationIncompletePayload(input.latestRun)?.reason === RESTRICTED_WORKSPACE_SOURCE_REASON
-                      ? "Retry the task."
-                      : readConfigurationIncompletePayload(input.latestRun)
-                        ?.reason === SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON
-                      ? `Board operator: the sandbox provider plugin named in the run failure is not ready; ${sandboxProviderPluginRemedy(
-                          readNonEmptyString(
-                            readConfigurationIncompletePayload(input.latestRun)
-                              ?.pluginStatus,
-                          ) ?? "error",
-                        )}, then explicitly retry the original owner or reassign.`
-                      : "Board operator: bind the missing secret(s) named in the run failure, then explicitly retry the original owner or reassign."
+                    ? buildConfigurationIncompleteNextAction(input.latestRun)
                     : recoveryCause === "execution_review_participant_recovery"
                       ? "Board operator: repair the failed review participant path, restore a live reviewer, explicitly reassign, or record an intentional resolution."
                       : "Board operator: inspect the evidence, repair the runtime if appropriate, then explicitly retry the original owner, reassign, or intentionally resolve the task.",
@@ -2654,7 +2666,7 @@ export function recoveryService(
           },
       monitorPolicy: isProviderQuotaWait
         ? { type: "wait_recovery", retryAgentId: routing.returnOwnerAgentId }
-        : null,
+        : buildBoardEscalationMonitorPolicy({ now }),
       maxAttempts: null,
       lastAttemptAt: now,
     });
@@ -3489,11 +3501,158 @@ export function recoveryService(
     return Boolean(run || wake);
   }
 
+  /**
+   * Keep telling the board until it answers.
+   *
+   * A board-owned escalation is a hand-off to a human, and a human is not a
+   * scheduler: without a clock the row is written once and never read again,
+   * so a paused assignee leaves a `blocked` issue that *looks* escalated and
+   * silently stops moving. This re-notifies on the due tick, bounded by the
+   * reminder budget in `monitorPolicy`, and never changes ownership.
+   *
+   * The tick is claimed with a conditional update before the comment is posted,
+   * so two overlapping sweeps cannot both remind for the same interval.
+   */
+  async function resurfaceBoardOwnedEscalation(input: {
+    action: typeof issueRecoveryActions.$inferSelect;
+    issue: Pick<
+      typeof issues.$inferSelect,
+      "id" | "companyId" | "identifier" | "assigneeAgentId" | "assigneeUserId"
+    >;
+  }): Promise<"notified" | "waiting" | "exhausted" | "claimed_elsewhere"> {
+    const now = new Date();
+    const decision = decideBoardEscalationResurface({
+      monitorPolicy: input.action.monitorPolicy,
+      now,
+      lastNotifiedAt: input.action.lastAttemptAt ?? input.action.createdAt,
+    });
+    if (!decision.due) {
+      return decision.reason === "exhausted" ? "exhausted" : "waiting";
+    }
+
+    const [claimed] = await db
+      .update(issueRecoveryActions)
+      .set({
+        monitorPolicy: decision.monitor,
+        lastAttemptAt: now,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(issueRecoveryActions.id, input.action.id),
+          eq(issueRecoveryActions.companyId, input.issue.companyId),
+          inArray(issueRecoveryActions.status, ["active", "escalated"]),
+          input.action.lastAttemptAt
+            ? eq(issueRecoveryActions.lastAttemptAt, input.action.lastAttemptAt)
+            : isNull(issueRecoveryActions.lastAttemptAt),
+        ),
+      )
+      .returning();
+    if (!claimed) return "claimed_elsewhere";
+
+    const reminder = decision.noticeNumber;
+    const maxNotices = decision.monitor.maxNotices;
+    const nextReminder = decision.monitor.nextCheckAt;
+    const recoveryActionId = input.action.id;
+
+    await issuesSvc.addComment(
+      input.issue.id,
+      [
+        "Paperclip is still waiting on a board decision for this issue.",
+        "",
+        `- Recovery action: \`${recoveryActionId}\``,
+        `- Cause: \`${input.action.cause}\``,
+        `- Escalated: \`${input.action.createdAt.toISOString()}\``,
+        `- Reminder: ${reminder} of ${maxNotices}`,
+        "- Source assignee: unchanged; recovery does not reassign, resume, or close it.",
+        nextReminder
+          ? `- Next reminder: \`${nextReminder}\``
+          : "- Next reminder: none — this is the last automatic reminder.",
+        "",
+        `Next action: ${input.action.nextAction}`,
+      ].join("\n"),
+      {},
+      {
+        authorType: "system",
+        presentation: compactRecoveryPresentation(
+          "Recovery escalation still unanswered",
+        ),
+        metadata: {
+          version: 1,
+          sourceRunId: null,
+          sections: [
+            {
+              title: "Recovery",
+              rows: [
+                {
+                  type: "key_value",
+                  label: "Recovery action",
+                  value: recoveryActionId,
+                },
+                { type: "key_value", label: "Cause", value: input.action.cause },
+                {
+                  type: "key_value",
+                  label: "Reminder",
+                  value: `${reminder} of ${maxNotices}`,
+                },
+                {
+                  type: "key_value",
+                  label: "Source assignee",
+                  value: "unchanged",
+                },
+                {
+                  type: "key_value",
+                  label: "Next reminder",
+                  value: nextReminder ?? "none",
+                },
+              ],
+            },
+          ],
+        },
+      },
+    );
+
+    await logActivity(db, {
+      companyId: input.issue.companyId,
+      actorType: "system",
+      actorId: "system",
+      agentId: null,
+      runId: null,
+      action: "issue.recovery_board_escalation_reminded",
+      entityType: "issue_recovery_action",
+      entityId: recoveryActionId,
+      details: {
+        source: "recovery.reconcile_active_recovery_actions",
+        sourceIssueId: input.issue.id,
+        sourceIdentifier: input.issue.identifier,
+        cause: input.action.cause,
+        ownerType: input.action.ownerType,
+        reminder,
+        maxNotices,
+        nextCheckAt: nextReminder,
+        sourceAssigneeAgentId: input.issue.assigneeAgentId,
+        sourceAssigneeUserId: input.issue.assigneeUserId,
+      },
+    });
+
+    return "notified";
+  }
+
   async function reconcileActiveRecoveryActions() {
+    // Only the columns this sweep reads: a full issue row would pull every
+    // description on each tick (issue-state-read.test.ts caps the bytes).
     const rows = await db
       .select({
         action: issueRecoveryActions,
-        issue: { ...dispositionRepairIssueFields, projectWorkspaceId: issues.projectWorkspaceId },
+        issue: {
+          id: issues.id,
+          companyId: issues.companyId,
+          status: issues.status,
+          identifier: issues.identifier,
+          assigneeAgentId: issues.assigneeAgentId,
+          assigneeUserId: issues.assigneeUserId,
+          projectWorkspaceId: issues.projectWorkspaceId,
+        },
       })
       .from(issueRecoveryActions)
       .innerJoin(
@@ -3509,6 +3668,7 @@ export function recoveryService(
       requeued: 0,
       escalated: 0,
       resolved: 0,
+      boardEscalationWaiting: 0,
       skipped: 0,
       issueIds: [] as string[],
     };
@@ -3645,7 +3805,29 @@ export function recoveryService(
         continue;
       }
 
-      if (action.ownerType === "board") continue;
+      // A board-owned escalation is a hand-off to a human, not a terminal write.
+      // Only rows that actually promise a board wake get the clock; a row whose
+      // wake policy was deliberately cleared (recovery budget exhausted) stays
+      // silent by design.
+      if (action.ownerType === "board") {
+        if (wakePolicyType !== "board_escalation") continue;
+        const outcome = await resurfaceBoardOwnedEscalation({ action, issue });
+        if (outcome === "notified") {
+          result.escalated += 1;
+          result.issueIds.push(issue.id);
+        } else if (outcome === "waiting") {
+          // A row between ticks is being monitored, not declined. This sweep's
+          // counters are folded into `reconcileStrandedAssignedIssues`, and the
+          // escalation that pass just wrote is always `waiting` on the same
+          // sweep - counting it as `skipped` reports one row as both escalated
+          // and skipped. `exhausted` and `claimed_elsewhere` stay skips: neither
+          // can happen to a freshly written row.
+          result.boardEscalationWaiting += 1;
+        } else {
+          result.skipped += 1;
+        }
+        continue;
+      }
 
       // Legacy takeover actions remain readable and resolvable, but recovery no
       // longer schedules another agent-owned wake for them.
@@ -4555,6 +4737,7 @@ export function recoveryService(
       recentProgressExempted: 0,
       operatorCancelExempted: 0,
       onboardingFirstTaskExempted: 0,
+      boardEscalationWaiting: 0,
       skipped: 0,
       issueIds: [] as string[],
     };
@@ -5749,6 +5932,7 @@ export function recoveryService(
     const activeRecovery = await reconcileActiveRecoveryActions();
     result.continuationRequeued += activeRecovery.requeued;
     result.escalated += activeRecovery.escalated;
+    result.boardEscalationWaiting += activeRecovery.boardEscalationWaiting;
     result.skipped += activeRecovery.skipped;
     result.issueIds.push(...activeRecovery.issueIds);
     result.issueIds = [...new Set(result.issueIds)];
@@ -6491,6 +6675,7 @@ export function recoveryService(
     reconcileStrandedAssignedIssues,
     reconcileLegacyContinuation,
     legacyRepairDispatchBlock,
+    reconcileActiveRecoveryActions,
     sweepStaleIssueLocks,
     reconcileResolvedDependencyWakeBackstop,
     readRecoveryTimerIntervalMs,

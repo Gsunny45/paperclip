@@ -7,6 +7,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import type { RunProcessResult } from "@paperclipai/adapter-utils/server-utils";
+
+import {
+  agentLaunchCwdRefusalMessage,
+  formatAgentLaunchCwdRejection,
+  resolveAgentLaunchCwd,
+  resolveDevServedCheckoutRoot,
+} from "@paperclipai/adapter-utils/agent-launch-cwd";
 import {
   adapterExecutionTargetIsRemote,
   adapterExecutionTargetRemoteCwd,
@@ -123,6 +130,8 @@ interface ClaudeRuntimeConfig {
   command: string;
   resolvedCommand: string;
   cwd: string;
+  /** Launch cwd when the workspace itself won; empty when a configured cwd did. */
+  effectiveWorkspaceCwd: string;
   workspaceId: string | null;
   workspaceRepoUrl: string | null;
   workspaceRepoRef: string | null;
@@ -206,10 +215,30 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
     : [];
   const runtimePrimaryUrl = asString(context.paperclipRuntimePrimaryUrl, "");
   const configuredCwd = asString(config.cwd, "");
-  const useConfiguredInsteadOfAgentHome = workspaceSource === "agent_home" && configuredCwd.length > 0;
-  const effectiveWorkspaceCwd = useConfiguredInsteadOfAgentHome ? "" : workspaceCwd;
-  const cwd = effectiveWorkspaceCwd || configuredCwd || process.cwd();
   const executionTargetIsRemote = adapterExecutionTargetIsRemote(executionTarget);
+  // A configured cwd still outranks the per-agent home fallback, but it can no
+  // longer aim the run at the dev checkout this server reloads on: a save there
+  // restarts the server and SIGTERMs every in-flight run. Remote execution
+  // writes on the other host, so the local watcher is not in play there.
+  const devServedCheckoutRoot = executionTargetIsRemote ? null : resolveDevServedCheckoutRoot();
+  const launchCwd = resolveAgentLaunchCwd({
+    workspaceCwd,
+    workspaceSource,
+    agentHome,
+    configuredCwd,
+    processCwd: process.cwd(),
+    devServedCheckoutRoot,
+  });
+  for (const rejection of launchCwd.rejections) {
+    await onLog("stdout", `[paperclip] ${formatAgentLaunchCwdRejection(rejection)}\n`);
+  }
+  if (!launchCwd.cwd) {
+    const message = agentLaunchCwdRefusalMessage(launchCwd, { devServedCheckoutRoot });
+    await onLog("stderr", `[paperclip] ${message}\n`);
+    throw new Error(message);
+  }
+  const effectiveWorkspaceCwd = launchCwd.source === "workspace" ? launchCwd.cwd : "";
+  const cwd = launchCwd.cwd;
   let effectiveExecutionCwd = adapterExecutionTargetRemoteCwd(executionTarget, cwd);
   const shapedWorkspaceEnv = shapePaperclipWorkspaceEnvForExecution({
     workspaceCwd: effectiveWorkspaceCwd,
@@ -358,6 +387,7 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
     command,
     resolvedCommand,
     cwd,
+    effectiveWorkspaceCwd,
     workspaceId,
     workspaceRepoUrl,
     workspaceRepoRef,
@@ -456,9 +486,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         (value): value is Record<string, unknown> => typeof value === "object" && value !== null,
       )
     : [];
-  const configuredCwd = asString(config.cwd, "");
-  const useConfiguredInsteadOfAgentHome = workspaceSource === "agent_home" && configuredCwd.length > 0;
-  const effectiveWorkspaceCwd = useConfiguredInsteadOfAgentHome ? "" : workspaceCwd;
   const hasExplicitClaudeConfigDir =
     typeof configEnv.CLAUDE_CONFIG_DIR === "string" && configEnv.CLAUDE_CONFIG_DIR.trim().length > 0;
   const instructionsFilePath = asString(config.instructionsFilePath, "").trim();
@@ -478,6 +505,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     command,
     resolvedCommand,
     cwd,
+    effectiveWorkspaceCwd,
     workspaceId,
     workspaceRepoUrl,
     workspaceRepoRef,

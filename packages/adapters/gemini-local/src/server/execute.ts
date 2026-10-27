@@ -56,6 +56,13 @@ import {
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
   runChildProcess,
 } from "@paperclipai/adapter-utils/server-utils";
+
+import {
+  agentLaunchCwdRefusalMessage,
+  formatAgentLaunchCwdRejection,
+  resolveAgentLaunchCwd,
+  resolveDevServedCheckoutRoot,
+} from "@paperclipai/adapter-utils/agent-launch-cwd";
 import { DEFAULT_GEMINI_LOCAL_MODEL, SANDBOX_INSTALL_COMMAND } from "../index.js";
 import {
   describeGeminiFailure,
@@ -256,9 +263,29 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     )
     : [];
   const configuredCwd = asString(config.cwd, "");
-  const useConfiguredInsteadOfAgentHome = workspaceSource === "agent_home" && configuredCwd.length > 0;
-  const effectiveWorkspaceCwd = useConfiguredInsteadOfAgentHome ? "" : workspaceCwd;
-  const cwd = effectiveWorkspaceCwd || configuredCwd || process.cwd();
+  // A configured cwd still outranks the per-agent home fallback, but it can no
+  // longer aim the run at the dev checkout this server reloads on: a save there
+  // restarts the server and SIGTERMs every in-flight run. Remote execution
+  // writes on the other host, so the local watcher is not in play there.
+  const devServedCheckoutRoot = executionTargetIsRemote ? null : resolveDevServedCheckoutRoot();
+  const launchCwd = resolveAgentLaunchCwd({
+    workspaceCwd,
+    workspaceSource,
+    agentHome,
+    configuredCwd,
+    processCwd: process.cwd(),
+    devServedCheckoutRoot,
+  });
+  for (const rejection of launchCwd.rejections) {
+    await onLog("stdout", `[paperclip] ${formatAgentLaunchCwdRejection(rejection)}\n`);
+  }
+  if (!launchCwd.cwd) {
+    const message = agentLaunchCwdRefusalMessage(launchCwd, { devServedCheckoutRoot });
+    await onLog("stderr", `[paperclip] ${message}\n`);
+    throw new Error(message);
+  }
+  const effectiveWorkspaceCwd = launchCwd.source === "workspace" ? launchCwd.cwd : "";
+  const cwd = launchCwd.cwd;
   let effectiveExecutionCwd = adapterExecutionTargetRemoteCwd(executionTarget, cwd);
   await ensureAbsoluteDirectory(cwd, { createIfMissing: true });
   const geminiSkillEntries = await readPaperclipRuntimeSkillEntries(config, __moduleDir);

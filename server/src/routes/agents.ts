@@ -2924,12 +2924,16 @@ export function agentRoutes(
     };
   }
 
+  // `configRedacted` is the only thing that tells a caller apart from an agent
+  // that genuinely has no configuration: both answer `adapterConfig: {}`. The
+  // blanked objects stay for callers that read the shape without the flag.
   function redactForRestrictedAgentView(agent: Awaited<ReturnType<typeof svc.getById>>) {
     if (!agent) return null;
     return {
       ...agent,
       adapterConfig: {},
       runtimeConfig: {},
+      configRedacted: true as const,
     };
   }
 
@@ -3905,7 +3909,24 @@ export function agentRoutes(
       res.json(result.map((agent) => redactAgentRowForResponse(agent)));
       return;
     }
-    res.json(result.map((agent) => redactForRestrictedAgentView(agent)));
+    // An agent's own row is already readable in full through `GET /agents/me`
+    // and the `isSelf` branch of `GET /agents/:id`, so blanking it here only
+    // made the list lie to the caller about its own configuration. A low-trust
+    // or denied self read stays blanked, to match what those two routes give
+    // the same caller.
+    const selfRow =
+      req.actor.type === "agent" && req.actor.agentId
+        ? (result.find((agent) => agent.id === req.actor.agentId) ?? null)
+        : null;
+    const selfTrustPreset = selfRow ? await resolveAgentSelfTrustPreset(req, selfRow) : null;
+    const selfAgentId = selfTrustPreset?.kind === "standard" ? selfRow?.id ?? null : null;
+    res.json(
+      result.map((agent) =>
+        selfAgentId && agent.id === selfAgentId
+          ? redactAgentRowForResponse(agent)
+          : redactForRestrictedAgentView(agent),
+      ),
+    );
   });
 
   router.get("/instance/scheduler-heartbeats", async (req, res) => {

@@ -41,6 +41,13 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 
 import {
+  agentLaunchCwdRefusalMessage,
+  formatAgentLaunchCwdRejection,
+  resolveAgentLaunchCwd,
+  resolveDevServedCheckoutRoot,
+} from "@paperclipai/adapter-utils/agent-launch-cwd";
+
+import {
   HERMES_CLI,
   DEFAULT_TIMEOUT_SEC,
   DEFAULT_GRACE_SEC,
@@ -60,6 +67,13 @@ import { reconcileHermesPaperclipSkills } from "./skills.js";
 
 function cfgString(v: unknown): string | undefined {
   return typeof v === "string" && v.length > 0 ? v : undefined;
+}
+/** An explicit config.cwd beats the run's workspace unless it is the served dev checkout (or inside it). */
+function explicitCwdWins(configured: string | undefined, servedRoot: string | null | undefined): boolean {
+  if (!configured) return false;
+  if (!servedRoot) return true;
+  const rel = path.relative(path.resolve(servedRoot), path.resolve(configured));
+  return rel.startsWith("..") || path.isAbsolute(rel);
 }
 function cfgNumber(v: unknown): number | undefined {
   return typeof v === "number" ? v : undefined;
@@ -278,6 +292,56 @@ function cleanResponse(raw: string): string {
 // ---------------------------------------------------------------------------
 // Output parsing
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Iteration-budget detection
+// ---------------------------------------------------------------------------
+
+// Hermes prints one of these banners when it stops on its agent-iteration cap
+// instead of finishing the task, and then exits non-zero. Without this, the
+// exit code is the only evidence Paperclip sees and the run is flattened into
+// `adapter_failed` — indistinguishable from a broken adapter, and eligible for
+// the transient retry ladder. Attribute the stop to the turn cap instead.
+// The trailing count is required so a transcript that merely mentions the
+// words ("we discussed the iteration budget reached last week") cannot relabel
+// a run.
+const ITERATION_BUDGET_EXHAUSTION_LINE =
+  /(?:iteration budget (?:reached|exhausted)|reached maximum iterations)\s*\(\s*\d+\s*(?:\/\s*\d+\s*)?\)/i;
+
+export const ITERATION_BUDGET_EXHAUSTED_ERROR_CODE = "max_turns_exhausted";
+
+export interface IterationBudgetExhaustion {
+  /** Iterations the agent actually used, when the banner names it. */
+  used: number | null;
+  /** The cap it hit, when the banner names it. */
+  limit: number | null;
+}
+
+export function detectIterationBudgetExhaustion(
+  stdout: string,
+  stderr: string,
+): IterationBudgetExhaustion | null {
+  let ratioLessMatch: IterationBudgetExhaustion | null = null;
+  for (const line of `${stdout}\n${stderr}`.split(/\r?\n/)) {
+    if (!ITERATION_BUDGET_EXHAUSTION_LINE.test(line)) continue;
+    const ratio = line.match(/(\d+)\s*\/\s*(\d+)/);
+    if (ratio) {
+      // Hermes prints "Reached maximum iterations (50)" just before the
+      // "Iteration budget reached (50/50)" banner, so prefer a line that
+      // actually names both numbers.
+      return { used: Number(ratio[1]), limit: Number(ratio[2]) };
+    }
+    ratioLessMatch ??= { used: null, limit: null };
+  }
+  return ratioLessMatch;
+}
+
+function describeIterationBudgetExhaustion(exhaustion: IterationBudgetExhaustion) {
+  if (exhaustion.used !== null && exhaustion.limit !== null) {
+    return `Hermes exhausted its iteration budget (${exhaustion.used}/${exhaustion.limit}) before finishing the task`;
+  }
+  return "Hermes exhausted its iteration budget before finishing the task";
+}
 
 function parseHermesOutput(stdout: string, stderr: string): ParsedOutput {
   const combined = stdout + "\n" + stderr;
@@ -534,14 +598,35 @@ export async function execute(
   if (envCommentId) env.PAPERCLIP_WAKE_COMMENT_ID = envCommentId;
 
   // ── Resolve working directory ──────────────────────────────────────────
-  const workspace = ctx.context?.paperclipWorkspace;
-  const workspaceCwd = workspace && typeof workspace === "object"
-    ? cfgString((workspace as Record<string, unknown>).cwd)
-    : undefined;
-  const cwd =
-    cfgString(config.cwd) || workspaceCwd || cfgString(ctx.config?.workspaceDir) || ".";
+  // Paperclip resolves a workspace for every run and records it on the run row.
+  // Honour it: the previous `"."` fallback resolved against the server's own
+  // process.cwd(), which in a dev checkout is the served tree, so the agent's
+  // first save restarted the server under every in-flight run.
+  // An explicit `config.cwd` still wins over the run's workspace (upstream's
+  // order); it goes through the same served-checkout guard as `configuredCwd`.
+  const workspaceContext = (ctxContext.paperclipWorkspace ?? {}) as Record<string, unknown>;
+  const devServedCheckoutRoot = resolveDevServedCheckoutRoot();
+  const launchCwd = resolveAgentLaunchCwd({
+    workspaceCwd: explicitCwdWins(cfgString(config.cwd), devServedCheckoutRoot)
+      ? undefined
+      : cfgString(workspaceContext.cwd),
+    workspaceSource: cfgString(workspaceContext.source),
+    agentHome: cfgString(workspaceContext.agentHome),
+    configuredCwd: cfgString(config.cwd) || cfgString(ctx.config?.workspaceDir),
+    processCwd: process.cwd(),
+    devServedCheckoutRoot,
+  });
+  for (const rejection of launchCwd.rejections) {
+    await ctx.onLog("stdout", `[hermes] ${formatAgentLaunchCwdRejection(rejection)}\n`);
+  }
+  if (!launchCwd.cwd) {
+    const message = agentLaunchCwdRefusalMessage(launchCwd, { devServedCheckoutRoot });
+    await ctx.onLog("stderr", `[hermes] ${message}\n`);
+    throw new Error(message);
+  }
+  const cwd = launchCwd.cwd;
   try {
-    await ensureAbsoluteDirectory(cwd);
+    await ensureAbsoluteDirectory(cwd, { createIfMissing: true });
   } catch {
     // Non-fatal
   }
@@ -611,9 +696,20 @@ export async function execute(
     model,
   };
 
-  if (parsed.errorMessage) {
+  const exitCodeIsFailure =
+    !result.timedOut && typeof result.exitCode === "number" && result.exitCode !== 0;
+  const iterationBudget = exitCodeIsFailure
+    ? detectIterationBudgetExhaustion(result.stdout ?? "", result.stderr ?? "")
+    : null;
+
+  if (iterationBudget) {
+    // The agent stopped on its iteration cap, not because the adapter broke.
+    // Name the real reason so the run record and lane stats separate the two.
+    executionResult.errorCode = ITERATION_BUDGET_EXHAUSTED_ERROR_CODE;
+    executionResult.errorMessage = describeIterationBudgetExhaustion(iterationBudget);
+  } else if (parsed.errorMessage) {
     executionResult.errorMessage = parsed.errorMessage;
-  } else if (!result.timedOut && typeof result.exitCode === "number" && result.exitCode !== 0) {
+  } else if (exitCodeIsFailure) {
     executionResult.errorMessage = `Hermes exited with code ${result.exitCode}`;
   }
 
@@ -636,6 +732,12 @@ export async function execute(
     session_id: parsed.sessionId || null,
     usage: parsed.usage || null,
     cost_usd: parsed.costUsd ?? null,
+    // A run that stopped on the iteration cap records the reason here too, so
+    // the stop metadata and lane stats read the same terminal reason the run
+    // record does (the server preserves this over its own inference).
+    ...(iterationBudget
+      ? { stopReason: ITERATION_BUDGET_EXHAUSTED_ERROR_CODE, iterationBudget }
+      : {}),
   };
 
   // Store session ID for next run

@@ -1,4 +1,5 @@
 import { deriveTaskKeyWithHeartbeatFallback } from "./run-state.js";
+import { deriveTaskKey } from "./run-preparation.js";
 import { infrastructureRetryDelayMs } from "../system-recovery-state.js";
 import {
   WORKSPACE_VALIDATION_FAILURE_CODE,
@@ -373,6 +374,19 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+/**
+ * HER-93: was this run's wake the system's own unscoped timer tick ("is there
+ * any new work?") rather than a request that someone made? A timer wake carries
+ * `wakeSource: "timer"` (or the `heartbeat_timer` wake reason) and, in the case
+ * we care about, no task to work on. A retry run copies the failed run's wake
+ * source, so a retry of a timer wake is recognised the same way even though the
+ * ladder overwrites `wakeReason` with the retry reason.
+ */
+function isUnscopedTimerWake(contextSnapshot: Record<string, unknown>) {
+  if (readNonEmptyString(contextSnapshot.wakeSource) === "timer") return true;
+  return readNonEmptyString(contextSnapshot.wakeReason) === "heartbeat_timer";
+}
+
 /** Retry persistence uses the service database and explicit lifecycle callbacks. */
 export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDependencies) {
   const {
@@ -473,6 +487,51 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     // not promote an untrusted or legacy contextSnapshot.issueId into a new
     // issue binding: that could either violate the FK or misclassify history.
     const issueId = run.scopeKind === "issue" ? run.issueId : null;
+
+    // HER-93: a bounded transient retry copies the failed run's context
+    // verbatim, so an issue-less automatic timer wake would be re-armed as
+    // another issue-less run. That successor has no issue to comment on or
+    // PATCH, it re-runs the adapter in the same working directory that just
+    // failed, and the next scheduled tick fires the same exploratory wake
+    // anyway - so the retry cannot repair anything and only multiplies the
+    // incident (in the measured window one dev-reload kill became three runs).
+    // Nothing downstream rejects it either: the promotion gate's
+    // isLegacyMissingIssueException deliberately lets a missing issue through
+    // for every retry reason except max-turn continuation, so this is the only
+    // place the ladder can refuse. The gate is deliberately narrow: it fires
+    // only when the wake is the system's own timer tick AND the context carries
+    // no task binding at all (no issueId/taskId/taskKey). An issue-less wake
+    // that someone requested (manual/on-demand/ping) is still retried, because
+    // there the retry IS the repair of that request.
+    if (
+      retryReason === BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON &&
+      !deriveTaskKey(contextSnapshot, null) &&
+      isUnscopedTimerWake(contextSnapshot)
+    ) {
+      await appendRunEvent(run, {
+        eventType: "lifecycle",
+        stream: "system",
+        level: "warn",
+        message:
+          "Bounded transient retry suppressed: an unscoped automatic wake has no task to retry",
+        payload: {
+          retryReason,
+          scheduledRetryAttempt: nextAttempt,
+          maxAttempts,
+          wakeReason: readNonEmptyString(contextSnapshot.wakeReason),
+          wakeSource: readNonEmptyString(contextSnapshot.wakeSource),
+          invocationSource: run.invocationSource,
+          triggerDetail: run.triggerDetail,
+        },
+      });
+      return {
+        outcome: "not_scheduled" as const,
+        reason:
+          "Bounded transient retry suppressed because an unscoped automatic wake has no task to retry",
+        errorCode: "unbound_run_has_no_task_to_retry" as const,
+        issueId: null,
+      };
+    }
 
     if (!baseSchedule) {
       const exhaustion = {

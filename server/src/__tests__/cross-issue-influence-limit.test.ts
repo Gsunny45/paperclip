@@ -263,8 +263,10 @@ describe("cross-issue influence limit rollout", () => {
         agentId: "33333333-3333-4333-8333-333333333333",
         targetIssueId: "55555555-5555-4555-8555-555555555555",
         kind: "comment",
-      }).catch((err: unknown) => err as { status: number; details: Record<string, unknown> });
-      return error;
+      }).catch((err: unknown) => err);
+      // Upstream (#12621) made this path count instead of reject, so the result
+      // is typed as a decision; this skipped test still reads it as the old refusal.
+      return error as unknown as { status: number; details: Record<string, unknown> };
     };
 
     const foreign = await refusalFor(counterDb(0, { agentId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }));

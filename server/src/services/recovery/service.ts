@@ -6796,7 +6796,6 @@ export function recoveryService(
     reconcileActiveRecoveryActions,
     reconcileLegacyContinuation,
     legacyRepairDispatchBlock,
-    reconcileActiveRecoveryActions,
     sweepStaleIssueLocks,
     reconcileResolvedDependencyWakeBackstop,
     readRecoveryTimerIntervalMs,

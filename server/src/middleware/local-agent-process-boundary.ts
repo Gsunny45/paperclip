@@ -37,7 +37,7 @@ export interface LocalProcessInfo {
   environment: Map<string, string>;
 }
 
-export type LocalPeerOwner = number | null | "unsupported" | { candidates: number[] };
+export type LocalPeerOwner = number | null | "unsupported" | "root_owned" | { candidates: number[] };
 
 export interface LocalProcessInspector {
   findPeerPids(sockets: readonly LocalPeerEndpoints[]): Promise<LocalPeerOwner[] | "unsupported">;
@@ -210,6 +210,11 @@ const linuxInspector: LocalProcessInspector = {
       if (!entry) return null;
       const owner = owners.get(`socket:[${entry.inode}]`);
       if (owner !== undefined) return owner;
+      // Local (HER board, WSL2): a browser on the Windows host reaches this server through
+      // WSL localhost forwarding, whose relay socket belongs to root. A non-root server cannot
+      // attribute that socket to a pid, so report it as its own case instead of "no owner";
+      // the boundary decides below whether to trust it (off unless explicitly enabled).
+      if (entry.uid === 0 && process.getuid?.() !== 0) return "root_owned";
       const current = after ? findSocketInTables(after, sockets[index]!) : null;
       if (!current || current.inode !== entry.inode || entry.uid !== process.getuid?.()) return null;
       return { candidates: hidden };
@@ -357,6 +362,9 @@ export function createLocalAgentProcessBoundary(options: LocalAgentProcessBounda
   const inspector = options.inspector === undefined ? defaultLocalProcessInspector() : options.inspector;
   const serverPid = options.serverPid ?? process.pid;
   const serverEnvironment = options.serverEnvironment ?? process.env;
+  // Agent runs here execute as the server user, never root, so a root-owned loopback peer is
+  // not an agent run. Opt-in only: without the flag such a peer is refused like upstream does.
+  const trustRootOwnedPeers = /^(1|true)$/i.test(serverEnvironment.PAPERCLIP_LOCAL_BOARD_TRUST_ROOT_PEERS ?? "");
   const classifications = new WeakMap<object, Promise<LocalPeerClassification>>();
   let serverAncestors: Promise<ReadonlySet<number>> | null = null;
   let warnedUnsupported = false;
@@ -386,6 +394,7 @@ export function createLocalAgentProcessBoundary(options: LocalAgentProcessBounda
     return owners.map((owner): LocalPeerClassification => {
       if (owner === "unsupported") return "unsupported";
       if (owner === null) return "agent_run";
+      if (owner === "root_owned") return trustRootOwnedPeers ? "operator" : "agent_run";
       if (typeof owner === "number") return operatorPid(owner, 0) ? "operator" : "agent_run";
       return owner.candidates.length && owner.candidates.every((pid) => operatorPid(pid, 2)) ? "operator" : "agent_run";
     });

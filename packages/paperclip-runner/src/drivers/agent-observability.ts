@@ -5,7 +5,9 @@ import { randomUUID } from "node:crypto";
 
 /** Controller-owned, secret-bearing options; excluded from all durable descriptors. */
 export interface ProviderObservabilityLaunch {
-  kind: "codex" | "claude" | "opencode";
+  // "hermes" mirrors adapter-utils ProviderObservabilityKind (local Phoenix wiring); the
+  // runner only branches on "codex", so a hermes launch passes through untouched.
+  kind: "codex" | "claude" | "opencode" | "hermes";
   compatibilityKey: string;
   otelConfig?: Record<string, unknown>;
   environment: Readonly<Record<string, string>>;

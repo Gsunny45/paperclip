@@ -424,9 +424,9 @@ describe("missing spawn command in a configuration_incomplete escalation", () =>
   });
 
   it("keeps the existing copy when no command was named", () => {
-    expect(configurationIncompleteNextAction({ missingSpawnCommand: null })).toContain("bind the missing secret(s)");
-    expect(configurationIncompleteNextAction({})).toContain("bind the missing secret(s)");
-    expect(buildConfigurationIncompleteRecoveryNoticeSeed(null, null).body).toContain("secret/env bindings");
+    expect(configurationIncompleteNextAction({ missingSpawnCommand: null })).toContain("A secret this agent needs is not set");
+    expect(configurationIncompleteNextAction({})).toContain("A secret this agent needs is not set");
+    expect(buildConfigurationIncompleteRecoveryNoticeSeed(null, null).body).toContain("a secret it needs is not set");
   });
 });
 

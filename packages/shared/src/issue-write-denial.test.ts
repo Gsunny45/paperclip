@@ -133,12 +133,11 @@ describe("describeIssueWriteDenial", () => {
     });
     expect(copy.description).toContain("whose context has no issue in it");
     expect(copy.whoCanAct).toContain("cannot be repaired by any header");
-    // "Continue from an issue-bound run" is the actionable sentence; the child
-    // issue fallback is secondary, so it must come after it.
+    // "Continue from an issue-bound run" is the actionable sentence. Upstream
+    // removed the child-issue fallback from every boundary denial, so it must
+    // not come back here either.
     expect(copy.sanctionedPath).toContain("issue-bound run");
-    expect(copy.sanctionedPath.indexOf("issue-bound run")).toBeLessThan(
-      copy.sanctionedPath.indexOf("child issue"),
-    );
+    expect(copy.sanctionedPath).not.toContain("child issue");
   });
 
   it("points a stale or foreign run id at the run actually executing the request", () => {

@@ -318,12 +318,11 @@ export function describeIssueWriteDenial(
           `Do not resend it: the server already read that value and found no live run for ` +
           `${actor} under it. Check that \`$PAPERCLIP_RUN_ID\` is the run currently ` +
           `executing this request and retry once with exactly that; if it has already ` +
-          `finished, continue on the next heartbeat run instead. Otherwise ` +
-          `${CHILD_ISSUE_PATH}.`,
+          `finished, continue on the next heartbeat run instead.`,
         run_has_no_source_issue:
           `The header was accepted, so do not resend it: this run has no issue in its ` +
           `context, and no retry of the same request can succeed. Continue from an ` +
-          `issue-bound run (assignment/dispatch) instead, or ${CHILD_ISSUE_PATH}.`,
+          `issue-bound run (assignment/dispatch) instead.`,
       };
       const whoCanActByReason: Record<IssueWriteRunContextReason, string> = {
         run_id_missing_or_malformed:

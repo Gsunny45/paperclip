@@ -85,11 +85,12 @@ fn fixture(
         reconnect_delay: Duration::from_millis(1),
         reconnect_grace: None,
         max_runtime: Duration::from_secs(30),
+        turn_scoped: false,
     };
     let descriptor = json!({
         "kind": "acpx", "provider": "acpx", "driver": "acpx_runtime",
-        "providerVersion": "0.13.1", "agent": agent, "model": "explicit-model",
-        "acpxVersion": "0.13.1", "agentServerPackage": profile["agentServerPackage"],
+        "providerVersion": "0.22.0", "agent": agent, "model": "explicit-model",
+        "acpxVersion": "0.22.0", "agentServerPackage": profile["agentServerPackage"],
         "agentServerVersion": profile["agentServerVersion"], "agentRuntimePackage": profile["agentRuntimePackage"],
         "agentRuntimeVersion": profile["agentRuntimeVersion"], "commandDigest": digest,
         "sidecarCommand": sidecar, "sidecarArgs": args, "runtimeDirectory": fixture.0,
@@ -123,6 +124,180 @@ fn settle(executor: &mut NativeProviderCommandExecutor) -> Vec<serde_json::Value
         executor.acknowledge_events(events.len()).unwrap();
         assert!(Instant::now() < deadline, "no completed provider turn");
     }
+}
+
+#[test]
+fn hosted_park_slow_acpx_observation_preserves_the_provider_and_next_turn() {
+    for agent in ["codex", "claude"] {
+        let (fixture, _config, mut executor, opened) = fixture(agent);
+        assert!(
+            !executor.host_park_ready().unwrap(),
+            "opening is not completed work"
+        );
+        executor
+            .execute(&command(
+                3,
+                "turn.start",
+                json!({"turnId":"first", "text":"Complete first work."}),
+            ))
+            .unwrap();
+        settle(&mut executor);
+        assert!(
+            executor.host_park_ready().unwrap(),
+            "completed surviving ACPX must become eligible"
+        );
+        fs::write(fixture.0.join("fault"), "slow-snapshot").unwrap();
+        let start = Instant::now();
+        assert!(!executor.host_park_ready().unwrap());
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "park probe blocked ordinary work"
+        );
+        assert!(
+            !executor.host_park_ready().unwrap(),
+            "an unfinished observation cannot prove readiness"
+        );
+        assert!(std::process::Command::new("kill")
+            .args(["-0", &opened["processId"].to_string()])
+            .status()
+            .unwrap()
+            .success());
+        fs::write(fixture.0.join("fault"), "").unwrap();
+        let second = executor
+            .execute(&command(
+                5,
+                "turn.start",
+                json!({"turnId":"second", "text":"Continue on the healthy session."}),
+            ))
+            .unwrap();
+        let events = settle(&mut executor);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["payload"]["code"] == "slow_park_observation")
+                .count(),
+            1
+        );
+        assert!(events
+            .iter()
+            .any(|event| event["payload"]["message"] == "Retained after a slow read."));
+        let snapshot = executor
+            .execute(&command(6, "session.snapshot", json!({})))
+            .unwrap();
+        assert_eq!(
+            snapshot.result["providerSessionId"],
+            opened["providerSessionId"]
+        );
+        // Existing MCP receipt epoch isolation replaces the sidecar on the next turn.
+        assert!(second.result["status"] == "accepted");
+        assert!(executor.host_park_ready().unwrap());
+        let journal = fs::read_to_string(fixture.0.join("sidecar.jsonl")).unwrap();
+        assert_eq!(
+            journal
+                .lines()
+                .filter(|line| line.contains("processStart"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            journal
+                .lines()
+                .filter(|line| line.contains("\"command\":\"turn.start\""))
+                .count(),
+            2
+        );
+        executor.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn hosted_park_acpx_preserves_late_goals_and_rejects_foreign_or_busy_observations() {
+    for agent in ["codex", "claude"] {
+        let (fixture, _config, mut executor, _) = fixture(agent);
+        executor
+            .execute(&command(
+                3,
+                "turn.start",
+                json!({"turnId":"first", "text":"Complete."}),
+            ))
+            .unwrap();
+        settle(&mut executor);
+        for fault in [
+            "active",
+            "tool",
+            "goal",
+            "foreign-snapshot",
+            "reject-goal",
+            "reject-snapshot",
+        ] {
+            fs::write(fixture.0.join("fault"), fault).unwrap();
+            assert!(
+                !executor.host_park_ready().unwrap(),
+                "{agent} admitted {fault}"
+            );
+        }
+        fs::write(fixture.0.join("fault"), "").unwrap();
+        assert!(
+            executor.host_park_ready().unwrap(),
+            "a refused optional read must leave the provider healthy"
+        );
+        fs::write(fixture.0.join("fault"), "goal-during-snapshot").unwrap();
+        assert!(!executor.host_park_ready().unwrap());
+        let retained = executor.retained_events().unwrap();
+        assert!(retained.iter().any(|event| event
+            .payload
+            .pointer("/goal/status")
+            .and_then(Value::as_str)
+            == Some("active")));
+        assert_eq!(executor.retained_events().unwrap(), retained);
+        assert!(!executor.host_park_ready().unwrap());
+        executor.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn hosted_park_acpx_requires_completion_in_this_lifetime_and_exact_authority() {
+    let (fixture, mut config, mut executor, _) = fixture("claude");
+    executor
+        .execute(&command(
+            3,
+            "turn.start",
+            json!({"turnId":"first", "text":"Complete."}),
+        ))
+        .unwrap();
+    settle(&mut executor);
+    executor.prepare_next_turn().unwrap();
+    assert!(
+        executor.host_park_ready().unwrap(),
+        "a generation restarted at the turn boundary is park-ready"
+    );
+    assert!(!executor
+        .prepare_for_park(Instant::now() + Duration::from_secs(20))
+        .unwrap());
+    assert!(
+        executor.host_park_ready().unwrap(),
+        "a prepared dormant generation inherits its park proof"
+    );
+    config.run_id = "other-run".to_owned();
+    executor.rotate_authority(&config);
+    assert!(!executor.host_park_ready().unwrap());
+    config.run_id = "run-1".to_owned();
+    drop(executor);
+    let before = fs::read_to_string(fixture.0.join("sidecar.jsonl")).unwrap();
+    let mut recovered = NativeProviderCommandExecutor::with_runner_config(&fixture.0, &config);
+    assert!(!recovered.host_park_ready().unwrap());
+    assert_eq!(
+        fs::read_to_string(fixture.0.join("sidecar.jsonl")).unwrap(),
+        before
+    );
+    recovered
+        .execute(&command(4, "session.snapshot", json!({})))
+        .unwrap();
+    assert!(
+        !recovered.host_park_ready().unwrap(),
+        "restored identity is not a completed current-generation turn"
+    );
+    recovered.shutdown().unwrap();
 }
 
 #[test]
@@ -290,4 +465,64 @@ fn rejected_read_tail_returns_a_command_error_without_starting_another_turn() {
             .unwrap();
     assert_eq!(state["lifecycle"], "closed");
     assert_eq!(state["activeTurnId"], Value::Null);
+}
+
+#[test]
+fn hosted_park_acpx_does_not_enable_an_unqualified_park_provider() {
+    let (_fixture, _config, mut executor, _) = fixture("grok");
+    executor
+        .execute(&command(
+            3,
+            "turn.start",
+            json!({"turnId":"first", "text":"Complete on an otherwise qualified release."}),
+        ))
+        .unwrap();
+    settle(&mut executor);
+    assert!(!executor.host_park_ready().unwrap());
+    assert!(!executor
+        .prepare_for_park(Instant::now() + Duration::from_secs(20))
+        .unwrap());
+    executor.shutdown().unwrap();
+}
+
+#[test]
+fn a_turn_end_restart_waits_until_an_abandoned_park_observation_tail_is_delivered() {
+    let (fixture, _config, mut executor, opened) = fixture("claude");
+    executor
+        .execute(&command(
+            3,
+            "turn.start",
+            json!({"turnId":"first", "text":"Complete first work."}),
+        ))
+        .unwrap();
+    settle(&mut executor);
+    fs::write(fixture.0.join("fault"), "slow-snapshot").unwrap();
+    assert!(!executor.host_park_ready().unwrap());
+    fs::write(fixture.0.join("fault"), "").unwrap();
+    let starts = || {
+        fs::read_to_string(fixture.0.join("sidecar.jsonl"))
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("processStart"))
+            .count()
+    };
+    executor.prepare_next_turn().unwrap();
+    assert_eq!(
+        starts(),
+        1,
+        "the old generation's tail is not yet delivered"
+    );
+    assert!(std::process::Command::new("kill")
+        .args(["-0", &opened["processId"].to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let events = executor.poll_events().unwrap();
+    assert!(events
+        .iter()
+        .any(|event| event.payload["code"] == "slow_park_observation"));
+    executor.acknowledge_events(events.len()).unwrap();
+    executor.prepare_next_turn().unwrap();
+    assert_eq!(starts(), 2);
+    executor.shutdown().unwrap();
 }

@@ -147,7 +147,8 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   const initialHarness = agentHarnessType(agent.adapterType, sourceWorkspaceConfig);
   const observabilityKind = (harness: string) => harness === "codex_local" ? "codex" as const
     : harness === "claude_local" ? "claude" as const
-      : harness === "opencode_local" && agent.adapterType === "paperclip_runner" ? "opencode" as const : undefined;
+      : harness === "opencode_local" && agent.adapterType === "paperclip_runner" ? "opencode" as const
+        : harness === "hermes_local" && agent.adapterType !== "paperclip_runner" ? "hermes" as const : undefined;
   const unsupportedObservability = !observabilityKind(initialHarness)
     ? "unsupported_harness" as const : preconfiguredHome && initialHarness === "codex_local" ? "unsupported_home_mode" as const : undefined;
   const observabilitySnapshot: ResolvedAgentObservability = await agentObservabilityService(db).resolve(agent.companyId, { runId: run.id, agentId: agent.id, responsibleUserId, issueId, unavailableReason: unsupportedObservability })

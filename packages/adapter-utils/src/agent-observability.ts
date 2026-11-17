@@ -45,7 +45,7 @@ export function observabilitySecretValues(launch: ProviderObservabilityLaunch | 
 }
 
 export function buildProviderObservabilityLaunch(input: {
-  kind: "codex" | "claude" | "opencode"; companyId: string; agentId: string; revision: string | null;
+  kind: ProviderObservabilityKind; companyId: string; agentId: string; revision: string | null;
   compatibilityKey: string; enabled: boolean; capture: AgentObservabilityCapture;
   logsEndpoint?: string; tracesEndpoint?: string; headers?: Readonly<Record<string, string>>;
 }): ProviderObservabilityLaunch {
@@ -78,6 +78,20 @@ export function buildProviderObservabilityLaunch(input: {
       OTEL_LOG_ASSISTANT_RESPONSES: capture.assistantResponses ? "1" : "0",
       OTEL_LOG_TOOL_DETAILS: capture.toolDetails ? "1" : "0",
       OTEL_LOG_TOOL_CONTENT: capture.toolContent ? "1" : "0",
+    });
+    return { kind, compatibilityKey, environment };
+  }
+  if (kind === "hermes") {
+    // Hermes CLI has no OpenTelemetry of its own. The adapter reads this launch
+    // in-process and posts one span per run, so this environment is never
+    // applied to the child Hermes process.
+    environment.PAPERCLIP_OBSERVABILITY_HERMES = enabled ? "1" : "0";
+    if (enabled) Object.assign(environment, {
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: input.tracesEndpoint,
+      OTEL_EXPORTER_OTLP_TRACES_HEADERS: encodeObservabilityHeaders(input.headers ?? {}),
+      OTEL_RESOURCE_ATTRIBUTES: Object.entries(attributes).map(([key, value]) => `${key}=${encodeURIComponent(value)}`).join(","),
+      OTEL_LOG_USER_PROMPTS: capture.userPrompts ? "1" : "0",
+      OTEL_LOG_ASSISTANT_RESPONSES: capture.assistantResponses ? "1" : "0",
     });
     return { kind, compatibilityKey, environment };
   }

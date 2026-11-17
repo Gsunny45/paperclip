@@ -60,6 +60,7 @@ import {
   resolveProvider,
 } from "./detect-model.js";
 import { reconcileHermesPaperclipSkills } from "./skills.js";
+import { createHermesCompanyObservability } from "./company-observability.js";
 
 // ---------------------------------------------------------------------------
 // Config helpers
@@ -519,6 +520,27 @@ export async function execute(
   const sessionId = persistSession ? prevSessionId : undefined;
   const prompt = buildPrompt(ctx, promptConfig, { resumedSession: Boolean(sessionId) });
 
+  // ── Company trace (Hermes has none of its own) ─────────────────────────
+  // One span per board run, exported to the company's OTLP endpoint. Opt-in
+  // and best-effort: a missing launch or a failed export never changes the run.
+  const continuationIssueId = (ctx.executionContinuation as { issueId?: unknown } | null | undefined)?.issueId;
+  const observability = createHermesCompanyObservability({
+    launch: ctx.observability,
+    span: {
+      runId: ctx.runId,
+      agentId: ctx.agent?.id ?? "",
+      companyId: ctx.agent?.companyId,
+      issueId: typeof continuationIssueId === "string" ? continuationIssueId : null,
+      model,
+      provider: resolvedProvider,
+      prompt,
+      sessionId: sessionId ?? null,
+    },
+    onDiagnostic: (message) => {
+      void ctx.onLog("stdout", `[hermes] ${message}\n`).catch(() => {});
+    },
+  });
+
   // ── Build command args ─────────────────────────────────────────────────
   // Use -Q (quiet) to get clean output: just response + session_id line
   const useQuiet = cfgBoolean(config.quiet) === true; // default false
@@ -748,6 +770,15 @@ export async function execute(
     executionResult.sessionParams = { sessionId: parsed.sessionId };
     executionResult.sessionDisplayId = parsed.sessionId.slice(0, 16);
   }
+
+
+  // ── Export company trace ───────────────────────────────────────────────
+  await observability?.finish({
+    exitCode: result.exitCode,
+    timedOut: result.timedOut,
+    errorCode: executionResult.errorCode ?? null,
+    response: parsed.response ?? null,
+  });
 
   return executionResult;
 }

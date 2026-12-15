@@ -319,7 +319,8 @@ import {
 } from "../attachment-types.js";
 import { retainBacklogHumanAssignment } from "../services/human-directed-work.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
-import { shouldWakeAssigneeForIssueComment } from "../services/issue-comment-wakeup.js";
+import { isNoisyIssueCommentActor, shouldWakeAssigneeForIssueComment } from "../services/issue-comment-wakeup.js";
+import { extractAgentMentionIds } from "@paperclipai/shared";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import {
   renderOnboardingGreeting,
@@ -17128,6 +17129,15 @@ export function issueRoutes(
               issueAtCommentStart: existing,
               reopened,
               currentStatus: issue.status,
+              mentionsAssignee: Boolean(
+                assigneeId && extractAgentMentionIds(commentBody).includes(assigneeId),
+              ),
+              actorIsNoise: isNoisyIssueCommentActor({
+                actorType: actor.actorType,
+                authorType: comment.authorType,
+                presentationKind: comment.presentation?.kind ?? null,
+                commentCreatedByRunId: comment.createdByRunId,
+              }),
             });
 
           if (
@@ -20804,6 +20814,15 @@ export function issueRoutes(
           issueAtCommentStart: issue,
           reopened,
           currentStatus: wakeIssueSnapshot.status,
+          mentionsAssignee: Boolean(
+            assigneeId && extractAgentMentionIds(req.body.body).includes(assigneeId),
+          ),
+          actorIsNoise: isNoisyIssueCommentActor({
+            actorType: actor.actorType,
+            authorType: comment.authorType,
+            presentationKind: comment.presentation?.kind ?? null,
+            commentCreatedByRunId: comment.createdByRunId,
+          }),
         });
         if (assigneeId && !goalCommentSteered && shouldWakeAssigneeForComment) {
           if (reopened) {

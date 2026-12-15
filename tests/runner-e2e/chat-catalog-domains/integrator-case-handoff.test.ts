@@ -20,7 +20,7 @@ function valid() {
 }
 describe("real Morgan same-primary review handoff", () => {
   it("source-qualifies an explicit self resume from a different chat execution without bypassing current-owner exclusion", () => {
-    const request = { selfComment: true, resumeRequested: true, commentCreatedByRunId: "source-chat", issueAtCommentStart: { checkoutRunId: null, executionRunId: null }, reopened: false, currentStatus: "in_progress" };
+    const request = { selfComment: true, resumeRequested: true, commentCreatedByRunId: "source-chat", issueAtCommentStart: { checkoutRunId: null, executionRunId: null }, reopened: false, currentStatus: "in_progress", mentionsAssignee: false, actorIsNoise: false };
     expect(shouldWakeAssigneeForIssueComment(request)).toBe(true);
     expect(shouldWakeAssigneeForIssueComment({ ...request, resumeRequested: false })).toBe(false);
     expect(shouldWakeAssigneeForIssueComment({ ...request, issueAtCommentStart: { executionRunId: "source-chat", checkoutRunId: null } })).toBe(false);

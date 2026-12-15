@@ -20815,7 +20815,7 @@ export function issueRoutes(
           reopened,
           currentStatus: wakeIssueSnapshot.status,
           mentionsAssignee: Boolean(
-            assigneeId && extractAgentMentionIds(commentBody).includes(assigneeId),
+            assigneeId && extractAgentMentionIds(req.body.body).includes(assigneeId),
           ),
           actorIsNoise: isNoisyIssueCommentActor({
             actorType: actor.actorType,
